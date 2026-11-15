@@ -44,6 +44,33 @@ def _prefix_names_served_profile(profile: str) -> bool:
 # Per-request /p/<profile>/ selection: set by the profile-prefix middleware, read by handlers.
 _api_request_profile: ContextVar[Optional[str]] = ContextVar(
     "api_server_request_profile", default=None)
+# Client surface (Mercury's X-Hermes-Surface header), strictly sanitized in the middleware
+# before storage; read by the api_server admission so the agent's platform hint knows where
+# it is speaking. Defaults "" (unknown) when the header is absent or fails the allow-list.
+_api_request_surface: ContextVar[str] = ContextVar("api_server_request_surface", default="")
+
+# Strict allow-list for the client surface before it reaches the (client-control-adjacent)
+# system prompt: machine role token only — never prose, spaces, or newlines. Mirrors the
+# session_api_turn._valid_surface re-validation (defense-in-depth).
+_SURFACE_ALLOW_RE = re.compile(r"^[a-z0-9|_-]{0,64}$")
+
+
+def _sanitize_surface_header(raw) -> str:
+    if not isinstance(raw, str):
+        return ""
+    value = raw.strip().lower()
+    return value if _SURFACE_ALLOW_RE.fullmatch(value) else ""
+
+
+class _ArtifactScopeFacade:
+    """Minimal scope for ``artifact_scope_key``: server-derived principal + session + transport family."""
+    __slots__ = ("principal_id", "session_id", "transport_family")
+
+    def __init__(self, principal_id: str, *, session_id: str = "", transport_family: str = ""):
+        self.principal_id = principal_id
+        self.session_id = session_id
+        self.transport_family = transport_family
+
 
 # /v1/capabilities static feature flags (order is part of the JSON shape).
 _STATIC_FEATURE_FLAGS = {

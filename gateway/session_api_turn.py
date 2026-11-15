@@ -61,12 +61,13 @@ def check_api_turn(authority, ref, payload):
         # 'browser_control' is accepted and ignored: admissions persisted while the removed
         # browser-extension control existed may carry it and must still recover.
         if (set(data) - {'history', 'settings', 'turn_author', 'media', 'run_owner_scope', 'browser_control',
-                         'relay_metadata', 'resume_unanswered'}
+                         'relay_metadata', 'resume_unanswered', 'surface'}
                 or data.get('resume_unanswered', True) is not True
                 or not {'history', 'settings'} <= set(data)
                 or not isinstance(data.get('relay_metadata', {}), dict)
                 or (data['history'] is not None and not isinstance(data['history'], list))
-                or ('run_owner_scope' in data and not _valid_owner_scope(data['run_owner_scope']))):
+                or ('run_owner_scope' in data and not _valid_owner_scope(data['run_owner_scope']))
+                or ('surface' in data and not _valid_surface(data['surface']))):
             raise AuthorityRefusal('invalid_params')
         if set(data['settings']) - set(_SETTING_KEYS):
             raise AuthorityRefusal('invalid_params')
@@ -79,13 +80,33 @@ def _valid_owner_scope(value):
     return isinstance(value, str) and _OWNER_SCOPE_RE.fullmatch(value) is not None
 
 
+
+_SURFACE_RE = __import__('re').compile(r'^[a-z0-9|_-]{0,64}$')
+
+
+def _valid_surface(value):
+    """A surface string must be a strict allow-list token (never prose / spaces / newlines):
+    it lands in the client-controlled region of the system prompt, so anything else is
+    rejected outright. Redundant with the header-seam sanitize (defense-in-depth)."""
+    return isinstance(value, str) and _SURFACE_RE.fullmatch(value) is not None
+
+
+def _request_surface():
+    """The authenticated request's client surface (Mercury's X-Hermes-Surface header),
+    as the middleware derived + sanitized it; never client JSON."""
+    from gateway.platforms.api_server import _api_request_surface
+    value = _api_request_surface.get()
+    return value if _valid_surface(value) else None
+
+
 def api_session_vars():
     """Session-context fields an executing API admission binds beyond the shared source:
     #98619 history-delivery provenance. ``{}`` when no API admission is executing."""
     current = api_execution.get()
     if current is None:
         return {}
-    return {'session_history_delivery': current['settings'].get('session_history_delivery') or ''}
+    return {'session_history_delivery': current['settings'].get('session_history_delivery') or '',
+            'surface': current.get('surface') or ''}
 
 
 def check_api_settings(adapter, settings):
@@ -177,6 +198,12 @@ def admit_api_steps(adapter, **kwargs):
         # This opaque namespace is persisted in the same row/transaction as
         # admission. It is never a bearer credential or execution input.
         payload['api_turn_v1']['run_owner_scope'] = run_owner_scope
+    surface = _request_surface()
+    if surface is not None:
+        # Client surface (Mercury's X-Hermes-Surface), sanitized at the header seam and
+        # re-validated here (defense-in-depth). Carried in the admission like the owner
+        # scope so the executing/recovered turn can bind it into the session context.
+        payload['api_turn_v1']['surface'] = surface
     # Refuse a foreign-surface target before committing any media for it (a refused
     # admission otherwise retains its image bytes under native-inputs/ forever).
     existing = store.sessions.get(sid)
@@ -360,6 +387,68 @@ async def run_api_turn(adapter, *, approval_notify_callback=None, approval_sessi
             aliases.pop(approval_session_key)
 
 
+async def _persist_context_usage(adapter, admitted, usage):
+    """Persist this session's last-known CURRENT context snapshot (used = the producer's current
+    occupancy figure, window = the model's context length) so a client can render a used/window
+    gauge on session load without a live turn. The producer derives occupancy from the compressor
+    (last_prompt_tokens, clamped) -- never the cumulative billing sum -- and a value over the
+    window is clamped here so the gauge never reads >100%. Best-effort: a metadata write must
+    never break a turn, so every failure is swallowed."""
+    import logging
+    import time
+    try:
+        _authority, ref, _row = admitted
+        session_id = getattr(ref, 'session_id', None)
+        if not session_id or not isinstance(usage, dict):
+            return
+        used = usage.get('context_used')
+        if not used:
+            # The caller's usage dict can omit context_used (the producer returns {} when it
+            # has no recorded occupancy). Re-derive from the LIVE authoritative agent so the
+            # ring still persists last-known occupancy instead of staying NULL — the live
+            # gauge already does this via get_authoritative_occupancy (context_breakdown.py),
+            # which is why the ring pops to life during a turn and reverts on reload.
+            try:
+                _auth, _ref, _r = admitted
+                _live = _auth.agent(_ref) if (_auth is not None and _ref is not None) else None
+                if _live is not None:
+                    from agent.context_breakdown import get_authoritative_occupancy
+                    _fields = get_authoritative_occupancy(_live)
+                    _used = _fields.get('context_used')
+                    if _used:
+                        usage = dict(usage)  # don't mutate the caller's dict
+                        usage['context_used'] = _used
+                        usage['context_window'] = _fields.get('context_max')
+                        usage['context_source'] = _fields.get('context_source') or 'provider_usage'
+                        used = _used
+            except Exception:
+                used = None  # re-derive is best-effort; never break the turn
+        if not used:
+            return
+        used = max(0, int(used))
+        window = int(usage.get('context_window') or 0)
+        model = usage.get('model') or ''
+        db = adapter._ensure_session_db()
+        if db is None:
+            return
+        if not model:
+            model = (db.get_session(session_id) or {}).get('model') or ''
+        if window <= 0 and model:
+            from agent.model_metadata import get_model_context_length_async
+            window = int(await get_model_context_length_async(model) or 0)
+        if window <= 0:
+            return
+        # Current occupancy must never read over the model window (>100% gauge): clamp. The
+        # produced value is already the compressor's last_prompt_tokens (never the cumulative
+        # billing sum), where a running += would read false >100% on long sessions.
+        used = min(used, window)
+        db.update_session_context_usage(
+            session_id,
+            {'used': used, 'window': window, 'model': model, 'updated_at': time.time()})
+    except Exception:
+        logging.getLogger(__name__).debug('context_usage persist skipped', exc_info=True)
+
+
 async def observe_api_turn(admitted, **kwargs):
     authority, ref, row = admitted
     store = authority_persistence(authority)
@@ -490,7 +579,9 @@ def prepare_api_execution(authority, ref, payload):
     return {'adapter': adapter, 'settings': settings, 'history': data['history'] if data else None,
             'content': content, 'turn_author': data.get('turn_author') if data else None,
             'relay_metadata': data.get('relay_metadata') if data else None,
-            'resume_unanswered': bool(data and data.get('resume_unanswered'))}
+            'resume_unanswered': bool(data and data.get('resume_unanswered')),
+            'surface': (data.get('surface') if data and _valid_surface(data.get('surface')) else None),
+}
 
 
 def _api_observers(authority, session_id):
