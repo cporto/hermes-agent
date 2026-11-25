@@ -6731,7 +6731,9 @@ class TestReasoningReplayForStrictProviders:
         assert result["completed"] is True
         sent_messages = agent.client.chat.completions.create.call_args.kwargs["messages"]
         replayed_assistant = next(msg for msg in sent_messages if msg.get("role") == "assistant")
-        assert replayed_assistant["reasoning_content"] == "provider-native scratchpad"
+        # reasoning TEXT is scoped to the turn in flight (upstream PR 149998),
+        # so an earlier turn keeps only the must-echo pad.
+        assert replayed_assistant["reasoning_content"] == " "
 
 
 # ---------------------------------------------------------------------------
