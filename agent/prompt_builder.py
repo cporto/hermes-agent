@@ -658,6 +658,39 @@ def hud_surface_note(valid_tool_names: set[str] | None = None,
 # swapped at the API boundary in _build_api_kwargs().
 DEVELOPER_ROLE_MODELS = ("gpt-5", "codex")
 
+# ── api_server render-capability clauses ─────────────────────────────────────────────
+# The api_server surface is shared by many clients with different renderers, so its hint
+# is COMPOSED: a render clause (selected by the capability field the client declared on
+# X-Hermes-Surface) plus the endpoint file-delivery clause. Every word below is
+# server-authored; a client can only select among these constants, never inject prose.
+API_SERVER_RENDER_PLAIN = (
+    "You're responding through the Hermes API server. This client has not declared "
+    "Markdown support, so write plain text: no asterisks, bullets, headers, tables, or "
+    "code fences — they may show up as literal characters. Treat this like a "
+    "conversation, not a document; keep responses brief and natural."
+)
+
+API_SERVER_RENDER_GFM = (
+    "You're responding through the Hermes API server to a client that declared Markdown "
+    "rendering. These render: headings, bold/italic, bullet and numbered lists (flat, not "
+    "nested), links, fenced code with a language tag, and pipe tables (`| col | col |`). "
+    "For any comparison or tabular data use a real Markdown table — never draw a table, "
+    "list, or text as an image. Raw HTML and ::preview widgets are not supported. Format "
+    "only when it aids scanning; conversational replies stay plain prose."
+)
+
+API_SERVER_NARROW_SCREEN = (
+    "The screen is phone-width: keep tables to 4 columns or fewer."
+)
+
+API_SERVER_FILES = (
+    "Files: images referenced as MEDIA:/absolute/path tags (.png/.jpg/.jpeg/.gif/.webp/.bmp, "
+    "up to 5MB) are inlined as base64 data URLs on the chat, completions, and responses "
+    "endpoints. Non-image files are NOT intercepted anywhere, and the runs endpoint "
+    "intercepts nothing — there a MEDIA: tag prints as literal text exposing a raw host "
+    "path. In those cases state the plain file path in your text instead of a MEDIA: tag."
+)
+
 # Hints for core surfaces only. A messaging platform's hint ships with its plugin
 # (``PlatformEntry.platform_hint``, read by agent/system_prompt._default_platform_hint).
 PLATFORM_HINTS = {
@@ -702,15 +735,10 @@ PLATFORM_HINTS = {
         "element (or window.hermes.send(\"prompt\")) sends that prompt as a hidden user turn — answer it by updating "
         "the widget's file, not with prose."
     ),
-    "api_server": (
-        "You're responding through an API server. The rendering layer is unknown — assume plain text. No markdown "
-        "formatting (no asterisks, bullets, headers, code fences). Treat this like a conversation, not a document. "
-        "Keep responses brief and natural. File/media delivery: images referenced as MEDIA:/absolute/path tags "
-        "(.png/.jpg/.jpeg/.gif/.webp/.bmp, up to 5MB) are inlined as base64 data URLs in responses on the chat, "
-        "completions, and responses endpoints. Non-image files are NOT intercepted anywhere, and the runs endpoint "
-        "intercepts nothing — a MEDIA: tag there renders as literal text exposing a raw host filesystem path. For "
-        "those cases, state the plain file path in your response text instead of a MEDIA: tag."
-    ),
+    # Fail-closed default: a client that declared no render capability (or any reader of
+    # this static table) gets the plain-text variant. platform_hint() swaps in the GFM
+    # variant only when the client declared it. See agent/system_prompt._api_render.
+    "api_server": f"{API_SERVER_RENDER_PLAIN} {API_SERVER_FILES}",
     # No "webui" hint on purpose: nothing constructs platform="webui" (the dashboard chat resolves to
     # 'desktop' or 'tui'). If a real WebUI chat surface ships, write a hint from its actual renderer.
 }

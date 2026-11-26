@@ -473,6 +473,22 @@ def _cron_delivery_hint(agent: Any) -> str:
     return f"Delivery destination ({deliver_key}): {hint}" if hint else ""
 
 
+# api_server render capability: the trailing field of X-Hermes-Surface (Mercury's
+# "<engine>|<device>|<display>|<input>|<render>" token, sanitized at the header seam).
+# Absent/unknown -> "plain", so a client that declared nothing keeps the fail-closed
+# plain-text hint. Positional and >= 5 so a future appended field cannot downgrade it.
+_RENDER_VALUES = frozenset({"gfm", "plain"})
+_NARROW_DEVICES = frozenset({"ios-pwa", "android-pwa", "mobile-browser"})
+
+
+def _api_render(surface: str) -> tuple[str, bool]:
+    """(render capability, narrow-screen) parsed from the sanitized surface token."""
+    parts = surface.split("|") if surface else []
+    render = parts[4] if len(parts) >= 5 and parts[4] in _RENDER_VALUES else "plain"
+    narrow = len(parts) >= 2 and parts[1] in _NARROW_DEVICES
+    return render, narrow
+
+
 def platform_hint(agent: Any) -> str:
     """Built-in/plugin platform hint + Telegram rich-messages opt-in + config
     override + desktop TUI clarifier; cron agents also carry their delivery channel's hint."""
@@ -481,18 +497,25 @@ def platform_hint(agent: Any) -> str:
         agent, platform_key, _default_platform_hint(platform_key, getattr(agent, "valid_tool_names", ())))
     if platform_key == "api_server":
         # The api_server surface is dynamic per request (Mercury's X-Hermes-Surface
-        # header, e.g. "webkit|ios-pwa|standalone|touch"): tell the model WHERE it is
-        # speaking, mirroring how every messaging platform's hint does. The value is
-        # strictly sanitized at the header seam (see gateway/session_context.set_surface),
-        # so embedding it here is not an injection vector.
+        # header, e.g. "webkit|ios-pwa|standalone|touch|gfm"): tell the model WHERE it is
+        # speaking AND what that client declared it can render. The value is strictly
+        # sanitized at the header seam (see gateway/session_context.set_surface), so
+        # embedding it here is not an injection vector; the capability field only SELECTS
+        # among server-authored clauses, it never becomes prompt text of its own.
+        from agent.prompt_builder import (
+            API_SERVER_FILES, API_SERVER_NARROW_SCREEN, API_SERVER_RENDER_GFM)
         from gateway.session_context import get_session_env
         _surface = get_session_env("HERMES_SURFACE", "").strip()
+        _render, _narrow = _api_render(_surface)
+        if _render == "gfm":
+            _parts = [API_SERVER_RENDER_GFM]
+            if _narrow:
+                _parts.append(API_SERVER_NARROW_SCREEN)
+            _parts.append(API_SERVER_FILES)
+            _effective_hint = " ".join(_parts)
+        # else: keep the static fail-closed PLATFORM_HINTS["api_server"]
         if _surface:
-            _effective_hint = (
-                f"{_effective_hint}\n\n"
-                f"You are speaking to the user through Hermes' API (Mercury or a compatible client). "
-                f"Current client surface: {_surface}."
-            ).strip()
+            _effective_hint = f"{_effective_hint}\n\nClient surface: {_surface}."
     if platform_key == "tui" and _effective_hint:
         _effective_hint = _tui_embedded_pane_clarifier(_effective_hint)
     if platform_key == "cron":
