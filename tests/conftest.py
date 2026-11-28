@@ -313,6 +313,32 @@ def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch):
     monkeypatch.setattr(
         hermes_constants, "_get_platform_default_hermes_home", isolated_platform_default
     )
+    # pm/environments.py does `from hermes_constants import _get_platform_default_hermes_home`
+    # at function scope, binding the ORIGINAL name into its own namespace — so patching
+    # hermes_constants alone does not reach it, and its data-root probe reads the REAL home
+    # (tripping tests/home_io_guard.py). Patch the module-local reference too.
+    try:
+        import pm.environments as _pm_environments
+        monkeypatch.setattr(
+            _pm_environments, "_get_platform_default_hermes_home", isolated_platform_default,
+            raising=False,
+        )
+        # ``owning_home_root`` also probes ``root.parent`` for the checkout it is
+        # handed. For the real checkout (``repo_root()`` lives under the operator's
+        # ``~/.hermes``) that parent IS the real home, and its ``facts.json`` probe
+        # trips tests/home_io_guard.py. In a hermetic test the real checkout has no
+        # owner worth binding to, so resolve the owner only for fixture checkouts.
+        _real_owning_home_root = _pm_environments.owning_home_root
+        _real_repo_root = Path(_pm_environments.__file__).resolve().parent.parent
+
+        def _isolated_owning_home_root(project_root: Path) -> Path | None:
+            if Path(project_root).resolve() == _real_repo_root:
+                return None
+            return _real_owning_home_root(project_root)
+
+        monkeypatch.setattr(_pm_environments, "owning_home_root", _isolated_owning_home_root)
+    except Exception:
+        pass
     fake_hermes_home = tmp_path / "hermes_test"
     fake_hermes_home.mkdir()
     (fake_hermes_home / "sessions").mkdir()
