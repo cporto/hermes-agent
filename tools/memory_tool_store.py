@@ -127,7 +127,12 @@ def _no_match_error(entries: list[str], old_text: str, verb: str, **extra) -> di
 
 
 def _over_limit(new_total: int, limit: int) -> str:
-    return f"would put memory at {new_total:,}/{limit:,} chars: free at least {new_total - limit:,} chars"
+    return (f"would put memory at {new_total:,}/{limit:,} chars: free at least "
+            f"{new_total - limit:,} chars. Do NOT improvise trims: run the "
+            f"consolidate-memory skill (test: would I decide wrongly without this "
+            f"when nothing prompts a search?). Governors stay in core; "
+            f"subject-triggered facts belong in memento. If the store is correctly "
+            f"full, raise the cap.")
 
 
 # Patch content cannot be empty, and 'remove' would drop the sibling facts in the entry.
@@ -460,9 +465,11 @@ class MemoryStore:
             new_total = len(ENTRY_DELIMITER.join(patched))
             if new_total > limit:
                 return self._failure_with_entries(target, (
-                    f"Patch would put memory at {new_total:,}/{limit:,} chars. Shorten the new "
-                    f"text, or 'remove' other stale or less important entries to make room "
-                    f"(see current_entries below), then retry — all in this turn."))
+                    f"Patch would put memory at {new_total:,}/{limit:,} chars. Do NOT "
+                    f"improvise trims: run the consolidate-memory skill (test: would I "
+                    f"decide wrongly without this when nothing prompts a search?). "
+                    f"Governors stay in core, subject-triggered facts go to memento. "
+                    f"If the store is correctly full, raise the cap."))
             return patched, "Entry patched.", {
                 "patched_entry_before": before, "patched_entry_after": after}
         return self._mutate(target, _apply)
