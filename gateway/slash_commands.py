@@ -866,6 +866,21 @@ class GatewaySlashCommandsMixin(
         question = event.get_command_args().strip()
         if not question:
             return t("gateway.btw.usage")
+        # LOCAL: "/btw radar" (and status/telemetry) routes to the btw-studio session radar
+        # instead of spending a side-question call. The radar is $0 (read-only state.db read).
+        # Unknown words fall through to the normal side-question behavior below.
+        if question.lower() in ("radar", "status", "telemetry"):
+            try:
+                from hermes_cli.plugins import get_plugin_commands
+                _cmds = get_plugin_commands() or {}
+                _radar = _cmds.get("radar")
+                if _radar is not None:
+                    _handler = _radar.get("handler")
+                    _out = _handler("") if _handler is not None else None
+                    if _out:
+                        return str(_out)
+            except Exception as e:
+                logger.debug("/btw radar guard failed, falling through: %s", e)
         source = event.source
         session_entry = await self.async_session_store.get_or_create_session(source)
         try:
