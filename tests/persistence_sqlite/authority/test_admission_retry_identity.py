@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pytest
 
-from persistence.authority.vocabulary import request_identity_payload
+from persistence.authority.vocabulary import retry_input
 from persistence.core.errors import AuthorityRefusal
 from tests.persistence_sqlite.authority._admission_support import EPOCH
 
@@ -24,12 +24,12 @@ def _admit(store, text, key, request_id="idem-1"):
     return record, created
 
 
-def test_request_identity_payload_drops_only_the_per_request_key():
+def test_retry_input_drops_only_the_per_request_key():
     p = _payload("hi", "chatcmpl-aaa")
-    assert request_identity_payload(p) == _payload("hi", None)
+    assert retry_input(p) == _payload("hi", None)
     assert p["api_turn_v1"]["approval_session_key"] == "chatcmpl-aaa", "must not mutate the stored payload"
     for plain in ({"text": "x"}, {"api_turn_v1": "oops"}, None, "str"):
-        assert request_identity_payload(plain) == plain
+        assert retry_input(plain) == plain
 
 
 def test_exact_retry_with_a_new_approval_session_key_replays_the_first_admission(seeded):

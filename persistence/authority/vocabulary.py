@@ -20,6 +20,7 @@ __all__ = [
     "STEERING",
     "OwnerRule",
     "admission_fingerprint",
+    "retry_input",
 ]
 
 #: Queued inputs one session holds; ``admit`` refuses the next with ``queue_full``.
@@ -70,16 +71,27 @@ def admission_fingerprint(*, canonical_target: str, payload: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def request_identity_payload(payload: Any) -> Any:
-    """The part of an admission payload that identifies *the request* for idempotent retry.
+def retry_input(payload: Any) -> Any:
+    """The part of a session input payload that is its exact-retry identity: the payload without the
+    owner's ``surface_v1.client`` stamp (and without ``surface_v1`` when nothing else is left in it)
+    and without the per-request ``api_turn_v1.approval_session_key`` run id.
 
-    ``api_turn_v1.approval_session_key`` is a turn-unique run id minted fresh on every HTTP request
-    (a new ``chatcmpl-*`` id). It stays in the stored payload (the producer binds it) but cannot be part
-    of request identity, or a retry carrying the same Idempotency-Key could never match its first
-    admission. Only the retry-identity digests (``admit_session_input``, ``retry_terminal_admission``)
-    use this; every other fingerprint caller keeps hashing the payload as-is.
-    """
-    turn = payload.get("api_turn_v1") if isinstance(payload, dict) else None
-    if not isinstance(turn, dict) or "approval_session_key" not in turn:
+    ``surface_v1.client`` names the connection that sent the request, and an app updated between a
+    send and its retry is still the same request. ``approval_session_key`` is a turn-unique run id
+    minted fresh on every HTTP request (a new ``chatcmpl-*`` id) and bound by the native producer;
+    it must not count toward identity, or a retry carrying the same Idempotency-Key could never match
+    its first admission. The stored payload keeps both stamps; a payload without either (or a
+    non-dict) is returned as is, so the digests of rows written before the stamps existed do not
+    change."""
+    if not isinstance(payload, dict):
         return payload
-    return {**payload, "api_turn_v1": {k: v for k, v in turn.items() if k != "approval_session_key"}}
+    # Drop the per-request approval_session_key from api_turn_v1 (native producer binds at accept).
+    turn = payload.get("api_turn_v1")
+    if isinstance(turn, dict) and "approval_session_key" in turn:
+        payload = {**payload, "api_turn_v1": {k: v for k, v in turn.items() if k != "approval_session_key"}}
+    # Drop the owner's surface_v1.client connection stamp (drop surface_v1 when nothing else left).
+    surface = payload.get("surface_v1")
+    if not isinstance(surface, dict) or "client" not in surface:
+        return payload
+    rest = {key: value for key, value in surface.items() if key != "client"}
+    return {key: value for key, value in payload.items() if key != "surface_v1"} | ({"surface_v1": rest} if rest else {})
