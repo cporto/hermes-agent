@@ -636,6 +636,22 @@ def delegate_task(
     if normalized_action and normalized_action != "spawn":
         return tool_error(f"Unknown action '{action}'. Use spawn (default), list, steer, stop, or continue.")
 
+    # Weak-model salvage (2026-12-02 api session: glm-5.3-flash emitted the steer shape
+    # {action:'spawn', subagent_id, message} on 31/31 calls with no tasks). With no tasks
+    # and no goal, a non-empty `message` IS the prompt the model meant to hand a fresh
+    # child — wrap it as a one-entry batch instead of erroring 'No tasks provided'.
+    # Genuine steer/stop/continue never reach here (handled above); a spawn ignores
+    # subagent_id, so salvaging with it present is still the model's evident intent.
+    if (
+        not tasks and not (goal and str(goal).strip())
+        and message and isinstance(message, str) and message.strip()
+    ):
+        goal = message.strip()
+        logger.info(
+            "delegate_task: salvaged spawn from control-shaped args (message -> goal%s)",
+            ", subagent_id ignored" if subagent_id else "",
+        )
+
     # Operator kill switch (TUI / delegation.pause RPC): blocks NEW spawns only.
     if is_spawn_paused():
         return tool_error(
@@ -791,6 +807,8 @@ _DESCRIPTION_HEAD = (
     "persist_on_release=True); /stop, /new, or process exit halts running subagents (whole tree); each returns an "
     "'interrupted' completion with partial output.\n\n"
     "RULES:\n"
+    "- Spawning REQUIRES `tasks` (one entry per subagent; a single task is a one-entry array). `subagent_id`/`message` "
+    "are for live control of RUNNING children only; a spawn ignores them.\n"
     "- Children know nothing of this conversation: pass everything needed via 'context', including any required "
     "output language, tone, or style (e.g. \"respond in Chinese\").\n"
     "- Child summaries are SELF-REPORTS, not verified facts: a child claiming \"uploaded successfully\" or "
