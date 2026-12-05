@@ -68,6 +68,7 @@ _STATIC_FEATURE_FLAGS = {
     "run_approval_response": True, "tool_progress_events": True, "approval_events": True,
     "session_resources": True, "model_options": True, "session_chat": True,
     "session_chat_streaming": True, "session_fork": True, "session_model_lock": True,
+    "session_side_question": True,
     "reasoning_streaming": True,
     "admin_config_rw": False, "jobs_admin": False, "memory_write_api": False,
     "skills_api": True, "audio_api": False, "realtime_voice": False,
@@ -95,6 +96,7 @@ _CAPABILITY_ENDPOINTS = (
     ("session_fork", ("POST", "/api/sessions/{session_id}/fork")),
     ("session_chat", ("POST", "/api/sessions/{session_id}/chat")),
     ("session_chat_stream", ("POST", "/api/sessions/{session_id}/chat/stream")),
+    ("session_btw", ("POST", "/api/sessions/{session_id}/btw", "session_side_question")),
     ("session_model_lock", ("POST", "/api/sessions/{session_id}/model")),
     ("files_download", ("GET", "/v1/files")),
     ("files_upload", ("POST", "/v1/files")),
@@ -943,6 +945,13 @@ def _error_response(
 ) -> web.Response:
     """``web.json_response(_openai_error(...), status=...)`` in one call."""
     return web.json_response(_openai_error(message, err_type, param, code), status=status, headers=headers)
+
+
+def _side_question_error(message: str, status: int, code: str) -> web.Response:
+    """``/api/sessions/{id}/btw``'s one error envelope: the OpenAI-style shape ``_error_response``
+    builds, with the route's own switchable ``side_question_*`` code."""
+    return _error_response(message, status, err_type="invalid_request_error" if status < 500 else "server_error",
+                           code=code, headers={"Retry-After": "1"} if status == 503 else None)
 
 
 def _invalid_request(message: str) -> web.Response:
@@ -1820,6 +1829,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             ('POST', '/api/sessions/{session_id}/clarify', self._handle_session_clarify),
             ('POST', '/api/sessions/{session_id}/chat', self._handle_session_chat),
             ("POST", "/api/sessions/{session_id}/chat/stream", self._handle_session_chat_stream),
+            ("POST", "/api/sessions/{session_id}/btw", self._handle_session_btw),
             ("POST", "/api/sessions/{session_id}/model", self._handle_session_model_lock),
             ("POST", "/v1/chat/completions", self._handle_chat_completions),
             ("POST", "/v1/responses", self._handle_responses),
@@ -3675,6 +3685,45 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
              "message": {"role": "assistant", "content": final_response}, "usage": usage,
              "runtime": await self._effective_turn_runtime(ctx["runtime_request"], result, usage)},
             headers=headers)
+
+    @_admit_api_agent_request
+    async def _handle_session_btw(self, request: web.Request) -> web.Response:
+        """POST /api/sessions/{session_id}/btw — a side question over the session's context,
+        answered inline: the TUI verb's machinery on the HTTP surface (never the FIFO, never the
+        transcript — ``gateway/session_tui_side.py`` ``answer_session_side_question``). One error
+        envelope: the OpenAI shape with a ``side_question_*`` code."""
+        from persistence import AuthorityRefusal
+        from gateway.session_tui_side import answer_session_side_question
+        # No session authority on this deployment is unavailability, not an unknown session.
+        authority = getattr(self.gateway_runner, "session_authority", None)
+        if authority is None:
+            return _side_question_error("No session authority on this deployment", 503,
+                                        "side_question_unavailable")
+        # Same concurrency cap the chat route answers to before doing any work.
+        limited = self._concurrency_limited_response()
+        if limited is not None:
+            return limited
+        session_id = request.match_info["session_id"]
+        # Existence is the STORE's truth, chat-route semantics (``_get_existing_session_or_404``):
+        # a store-present session that is not live is valid and takes the one-shot path.
+        _session, err = await self._get_existing_session_or_404(session_id)
+        if err is not None:
+            if err.status == 404:
+                return _side_question_error(f"Session not found: {session_id}", 404,
+                                            "side_question_unknown_session")
+            return _side_question_error("Session database unavailable", 503, "side_question_unavailable")
+        body, err = await self._read_json_body(request)
+        text = body.get("text") if not err else None
+        if err is not None or not isinstance(text, str) or not text.strip():
+            return _side_question_error("text must be a non-empty string", 400, "side_question_invalid_text")
+        try:
+            answer = await answer_session_side_question(authority, session_id, text)
+        except AuthorityRefusal as exc:  # admission closed (drain) or another pre-work refusal
+            return _side_question_error(str(exc), 503, "side_question_unavailable")
+        except Exception as exc:
+            logger.warning("Side question failed for session %s", session_id, exc_info=True)
+            return _side_question_error(f"Side question failed: {exc}", 502, "side_question_failed")
+        return web.json_response({"answer": answer, "kind": "side_question"})
 
     @_admit_api_agent_request
     async def _handle_session_chat_stream(self, request: web.Request) -> web.StreamResponse:
