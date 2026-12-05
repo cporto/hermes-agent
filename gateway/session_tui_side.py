@@ -8,6 +8,7 @@ transcript. It runs on a daemon thread
 under the owning profile's scope and the session's frozen launch policy (cwd, terminal, model
 route, toolsets), so a session that never ran a turn (no resident agent) works the same.
 """
+from concurrent.futures import Future
 from functools import partial
 import asyncio
 import contextlib
@@ -69,7 +70,8 @@ def _side_scope(authority, policy, task_id):
     with owner_scope(authority, hydrate_secrets=True), policy_scope(policy, authority=authority):
         # async_delivery=False: the side agent's answer is one ``*.complete`` event, and its bg_* session
         # has no later turn to wake, so a background delegate_task joins in this run (#140569).
-        tokens = set_session_vars(session_key=task_id, session_id=task_id, cwd=policy.cwd, profile=profile,
+        tokens = set_session_vars(session_key=task_id, session_id=task_id,
+                                  cwd=policy.cwd if policy is not None else '', profile=profile,
                                   async_delivery=False)
         try:
             # The session's workspace, as its own turns get it (#140665): mounted at /workspace in a
@@ -124,13 +126,18 @@ def _abandoned(holder):
     return bool(abandoned and abandoned())
 
 
-def _spawn(authority, ref, task_id, event_type, body, extra=None, holder=None):
+def _spawn(authority, ref, task_id, event_type, body, extra=None, holder=None, bridge=None):
     """Run ``body()`` on a daemon thread; publish its text (or ``error: <exc>``) on the session.
 
     The thread is owner work until it unwinds: the authority's ``_side_agents`` ledger is counted by
     the restart wait, the shutdown drain, the SessionDB close gate and idle exit
     (``session_runtime_workers.uncounted_runtime_work``), and profile retirement interrupts
-    ``holder[0]`` (the side agent, once built) and joins the thread."""
+    ``holder[0]`` (the side agent, once built) and joins the thread.
+
+    An inline caller (HTTP ``/btw``) passes ``bridge`` (a ``concurrent.futures.Future``): the thread
+    completes it with the answer, or with the failure the ``error:`` text was rendered from, so the
+    HTTP response awaits the very run the ledger counts. A caller that gave up first cancels the
+    bridge; the run itself still unwinds here and publishes on the session."""
     from gateway.session_runtime_workers import persist_work_count, publish_work_count
     extra = extra or {}
     ledger = getattr(authority, '_side_agents', None)
@@ -145,9 +152,11 @@ def _spawn(authority, ref, task_id, event_type, body, extra=None, holder=None):
         # The whole target: a BaseException the agent re-raises (cancellation, exit) must not
         # leave a dead thread counted as owner work.
         try:
+            failed = None
             try:
-                text = body()
+                value = text = body()
             except Exception as exc:
+                failed = exc
                 logger.warning('Side agent %s failed', task_id, exc_info=True)
                 # A refusal names the check that fired (``workspace_unavailable (cwd: <path>)``).
                 field, detail = getattr(exc, 'field', None), getattr(exc, 'detail', None)
@@ -157,6 +166,15 @@ def _spawn(authority, ref, task_id, event_type, body, extra=None, holder=None):
             if live is not None and not _abandoned(holder):
                 live.event_stream.publish(ref.session_id, {'task_id': task_id, **extra, 'text': str(text or '')},
                                           event_type=event_type)
+            if bridge is not None:
+                # A caller that disconnected first has the bridge cancelled: keep unwinding.
+                with contextlib.suppress(Exception):
+                    (bridge.set_exception(failed) if failed is not None else bridge.set_result(value))
+        except BaseException as exc:
+            if bridge is not None:
+                with contextlib.suppress(Exception):
+                    bridge.set_exception(exc)
+            raise
         finally:
             ledger.pop(thread, None)
             if loop is not None:
@@ -223,6 +241,71 @@ async def btw(connection, ref, params):
                                         on_fork=handle.set_fork, should_stop=handle.stopped.is_set) or ''
 
     return _spawn(authority, ref, task_id, 'btw.complete', body, extra={'question': text}, holder=[handle])
+
+
+async def answer_session_side_question(authority, session_key, text):
+    """HTTP ``POST /api/sessions/{id}/btw`` (``api_server._handle_session_btw``): the TUI verb's side
+    question, awaited inline. Same ``_spawn`` machinery as :func:`btw` (the ``_side_agents`` ledger,
+    ``persist_work_count``, a ``_SideQuestionStop`` holder the drain/retirement can hard_interrupt
+    and join); the spawned thread completes a bridge future the HTTP response awaits.
+
+    A turn the FIFO owns (admitted or in flight — the authority's pending view,
+    ``SessionAuthority._pending_rows``, on its logical admission identity) is NEVER forked against:
+    the one-shot answers over the session's STORED transcript. Idle sessions fork the resident agent
+    like the TUI verb; a store-present session with no resident agent (``authority.agent`` is None)
+    answers from its stored transcript too. Raises ``AuthorityRefusal`` before any work starts; the
+    answer call's own failure propagates to the awaiting caller."""
+    if not isinstance(text, str) or not text.strip():
+        raise AuthorityRefusal('invalid_params')
+    authority._require_admission_open()
+    from gateway.session_contract import SessionRef
+    ref = SessionRef(authority.profile_id, session_key)
+    live = authority.sessions.get(session_key)
+    # In-flight check on the FIFO's admission identity (the compression lineage's root), so a
+    # queued/started row the client does not name still bites.
+    pending_ref = SessionRef(authority.profile_id, authority.logical_owner(session_key))
+    in_flight = bool(authority._pending_rows(pending_ref))
+    # Fork only when idle (never against a mid-turn parent); a missing resident agent is the
+    # one-shot path, not an error.
+    agent = None if (in_flight or live is None) else authority.agent(ref)
+    snapshot = list(getattr(agent, '_session_messages', None) or [])
+    # The frozen policy shapes the scope and the one-shot's main route; an unrestored or absent
+    # one (a non-LOCAL live session) degrades to the owner scope and aux-task routing — a side
+    # question runs no tools, so only the route is lost, never the safety boundary.
+    policy = None
+    if live is not None:
+        from gateway.session_policy import policy_for_source
+        with contextlib.suppress(AuthorityRefusal):
+            policy = policy_for_source(authority.runner, live.source)
+    task_id = f'btw_{uuid.uuid4().hex[:6]}'
+    handle = _SideQuestionStop()
+
+    def body():
+        from agent.side_question import answer_side_question
+        from gateway.session_persistence import authority_persistence
+        if snapshot:
+            history = list(snapshot)
+        else:
+            # Stored transcript only: never the resident agent's in-memory rows mid-turn.
+            from gateway.session_local_recovery import transcript_target
+            target = (transcript_target(authority, ref) if live is not None
+                      else authority.physical_target(ref))
+            history = [m.as_openai_message() for m in
+                       authority_persistence(authority).messages.read_conversation(target)]
+        with _side_scope(authority, policy, task_id):
+            main_runtime = None
+            if policy is not None:
+                model, runtime = _resolve_runtime(authority, policy)
+                main_runtime = {'model': model, 'session_id': session_key,
+                                **{key: runtime.get(key) for key in
+                                   ('provider', 'base_url', 'api_key', 'api_mode')}}
+            return answer_side_question(text, history, parent_agent=agent, main_runtime=main_runtime,
+                                        on_fork=handle.set_fork, should_stop=handle.stopped.is_set) or ''
+
+    bridge = Future()
+    _spawn(authority, ref, task_id, 'btw.complete', body, extra={'question': text}, holder=[handle],
+           bridge=bridge)
+    return await asyncio.wrap_future(bridge)
 
 
 class _SideQuestionStop:
