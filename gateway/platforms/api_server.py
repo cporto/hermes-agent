@@ -1759,6 +1759,21 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             self.gateway_runner, _api_request_profile.get(), request.match_info.get("tail", ""), request,
             scoped=True)
 
+    def _make_surface_middleware(self):
+        """Bind the client surface (X-Hermes-Surface) for ALL routes: the profile-prefix
+        middleware below does the same but only covers /p/<profile>/, so plain-route callers
+        (Mercury) would otherwise leave _api_request_surface unset."""
+
+        @web.middleware
+        async def surface_middleware(request: web.Request, handler):
+            surface_token = _api_request_surface.set(
+                _sanitize_surface_header(request.headers.get("X-Hermes-Surface", "")))
+            try:
+                return await handler(request)
+            finally:
+                _api_request_surface.reset(surface_token)
+        return surface_middleware
+
     def _make_profile_prefix_middleware(self):
         """Reject unknown /p/<profile>/ prefixes and scope the request home."""
 
@@ -4874,7 +4889,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         try:
             from gateway.platforms.api_server_config_guard import config_unavailable_middleware
             mws = [mw for mw in (  # the config guard outermost: entering a profile scope reads config
-                config_unavailable_middleware, self._make_profile_prefix_middleware(), cors_middleware,
+                config_unavailable_middleware, self._make_surface_middleware(),
+                self._make_profile_prefix_middleware(), cors_middleware,
                 body_limit_middleware, security_headers_middleware) if mw is not None]
             self._app = web.Application(middlewares=mws, client_max_size=MAX_REQUEST_BYTES)
             assert self._app is not None
