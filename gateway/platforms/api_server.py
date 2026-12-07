@@ -3762,8 +3762,41 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         self._set_run_status(
             run_id, "queued", session_id=session_id, model=ctx["body"].get("model", self._model_name))
 
+        # Reasoning deltas are coalesced before they reach the wire: every frame
+        # joins the replayable run stream (GET /v1/runs/{id}/events), so per-token
+        # emission would inflate replay in proportion to reasoning tokens (a
+        # 23k-token reasoning turn would otherwise become 23k frames).
+        _r_buf: list[str] = []
+        _r_lock = threading.Lock()
+        _r_t0: float | None = None
+
+        def _flush_reasoning() -> None:
+            nonlocal _r_t0
+            with _r_lock:
+                text = "".join(_r_buf)
+                _r_buf.clear()
+                _r_t0 = None
+            if text:
+                events.enqueue("tool.progress", {"message_id": message_id,
+                                                 "tool_name": "_thinking",
+                                                 "delta": text})
+
+        def _reasoning(delta: str) -> None:
+            nonlocal _r_t0
+            if not isinstance(delta, str) or not delta:
+                return
+            with _r_lock:
+                if _r_t0 is None:
+                    _r_t0 = time.monotonic()
+                _r_buf.append(delta)
+                buffered = sum(len(x) for x in _r_buf)
+                due = buffered >= 256 or (time.monotonic() - _r_t0) >= 0.25
+            if due:
+                _flush_reasoning()
+
         def _delta(delta: str) -> None:
             if delta:
+                _flush_reasoning()  # ordering barrier: reasoning precedes answer text
                 events.enqueue("assistant.delta", {"message_id": message_id, "delta": delta})
 
         def _tool_progress(event_type: str, tool_name: str | None = None, preview: str | None = None, args=None, **kwargs) -> None:
@@ -3866,11 +3899,23 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 self._set_run_status(run_id, "running", last_event="run.started")
                 await queue.put(_event_payload("message.started", {"message": {"id": message_id, "role": "assistant"}}))
                 history = await self._conversation_history_for_session(session_id)
+                # Reasoning is emitted only when this surface's display gate says
+                # so. display.show_reasoning is the sole authority (regression
+                # #121524 keeps it independent of display.tool_progress); the
+                # fallback is False so an unconfigured gateway is unchanged.
+                try:
+                    from hermes_cli.config import load_config as _load_cfg_display
+                    _show_reasoning = resolve_display_setting(
+                        _load_cfg_display(), "api_server", "show_reasoning", False)
+                except Exception:
+                    _show_reasoning = False
+                _reasoning_kw = {"reasoning_callback": _reasoning} if _show_reasoning else {}
                 result, usage = await self._run_agent(
                     conversation_history=history, stream_delta_callback=_delta,
                     tool_progress_callback=_tool_progress, interim_assistant_callback=_commentary,
                     active_run_id=run_id, approval_notify_callback=approval_notify,
                     approval_session_key=run_id, clarify_notify_callback=_clarify_notify,
+                    **_reasoning_kw,
                     **ctx["run_kwargs"])
                 await events.flush()
                 is_dict = isinstance(result, dict)
@@ -3881,6 +3926,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 # Terminal status and flags come from the result (interrupted -> cancelled,
                 # unfinished -> failed); a late steer rides along as ``pending_steer`` for replay.
                 status, fields = _api_runs.terminal_run_status(result if is_dict else {})
+                _flush_reasoning()  # no reasoning may land after the terminal frame
                 await queue.put(_event_payload("assistant.completed", {
                     "session_id": effective_session_id, "message_id": message_id,
                     "content": final_response, **fields, "runtime": effective_runtime}))
