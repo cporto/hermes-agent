@@ -2145,7 +2145,7 @@ class TestSmartSkipForOptedInInteractiveApi:
                 _os.environ[k] = v
 
     def test_opted_in_interactive_skips_smart_gate_and_reaches_notify(self, monkeypatch):
-        from approval.gate as mod
+        import approval.gate as mod
 
         mod._session_approved.clear()
         mod._permanent_approved.clear()
@@ -2191,7 +2191,7 @@ class TestSmartSkipForOptedInInteractiveApi:
     def test_non_opted_in_still_runs_smart_gate(self, monkeypatch):
         """Without the api-interactive opt-in, smart mode keeps the guardian gate
         (the existing behavior) — the skip is ONLY for opted-in interactive cards."""
-        from approval.gate as mod
+        import approval.gate as mod
 
         mod._session_approved.clear()
         mod._permanent_approved.clear()
@@ -2225,7 +2225,7 @@ class TestSmartSkipForOptedInInteractiveApi:
         agent.run_conversation; this test mirrors that re-bind and proves the gate
         then skips the smart guardian and fires the human card."""
         import asyncio
-        from approval.gate as mod
+        import approval.gate as mod
 
         mod._session_approved.clear()
         mod._permanent_approved.clear()

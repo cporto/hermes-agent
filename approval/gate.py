@@ -690,6 +690,18 @@ def _user_approved(session_key: str, description: str) -> dict:
     return {"approved": True, "message": None, "user_approved": True, "description": description}
 
 
+def gateway_queue_keys() -> list[str]:
+    """Snapshot of the keys currently holding pending gateway approvals (read-only).
+
+    Lets a resolver discover the identifier a gate actually parked an approval under,
+    instead of guessing it. The queue keys are the producer's session keys (e.g. a
+    qualified ``agent:<ns>:<platform>:dm:<chat_id>``), which can differ from a natural
+    ``session_id`` — the exact divergence that turns an approval into an unresolvable 0.
+    """
+    with _lock:
+        return list(_gateway_queues.keys())
+
+
 def _gateway_notify_cb(session_key: str):
     from approval.notify_lease import current
     lease = current(session_key)
