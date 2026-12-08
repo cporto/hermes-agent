@@ -45,46 +45,9 @@ def _prefix_names_served_profile(profile: str) -> bool:
 _api_request_profile: ContextVar[Optional[str]] = ContextVar(
     "api_server_request_profile", default=None)
 
-# /v1/capabilities static feature flags (order is part of the JSON shape).
-_STATIC_FEATURE_FLAGS = {
-    "run_status": True, "run_events_sse": True, "run_stop": True, "run_steer": True,
-    "run_approval_response": True, "tool_progress_events": True, "approval_events": True,
-    "session_resources": True, "model_options": True, "session_chat": True,
-    "session_chat_streaming": True, "session_fork": True, "session_model_lock": True,
-    "session_side_question": True,
-    "reasoning_streaming": True,
-    "admin_config_rw": False, "jobs_admin": False, "memory_write_api": False,
-    "skills_api": True, "audio_api": False, "realtime_voice": False,
-    "session_continuity_header": "X-Hermes-Session-Id",
-    "session_key_header": "X-Hermes-Session-Key"}
-# /v1/capabilities "endpoints" table: name -> (method, path[, feature]). An entry naming a
-# feature is advertised only while that "features" flag is truthy on this listener.
-_CAPABILITY_ENDPOINTS = (
-    ("health", ("GET", "/health")), ("health_detailed", ("GET", "/health/detailed")),
-    ("models", ("GET", "/v1/models")), ("model_options", ("GET", "/api/model/options")),
-    ("chat_completions", ("POST", "/v1/chat/completions")),
-    ("responses", ("POST", "/v1/responses")), ("runs", ("POST", "/v1/runs")),
-    ("run_status", ("GET", "/v1/runs/{run_id}")),
-    ("run_events", ("GET", "/v1/runs/{run_id}/events")),
-    ("run_approval", ("POST", "/v1/runs/{run_id}/approval")),
-    ("run_steer", ("POST", "/v1/runs/{run_id}/steer")),
-    ("run_unknown_resolution", ("POST", "/v1/runs/{run_id}/resolve-unknown", "run_unknown_resolution")),
-    ("run_stop", ("POST", "/v1/runs/{run_id}/stop")), ("skills", ("GET", "/v1/skills")),
-    ("toolsets", ("GET", "/v1/toolsets")), ("sessions", ("GET", "/api/sessions")),
-    ("session_create", ("POST", "/api/sessions")),
-    ("session", ("GET", "/api/sessions/{session_id}")),
-    ("session_update", ("PATCH", "/api/sessions/{session_id}")),
-    ("session_delete", ("DELETE", "/api/sessions/{session_id}")),
-    ("session_messages", ("GET", "/api/sessions/{session_id}/messages")),
-    ("session_fork", ("POST", "/api/sessions/{session_id}/fork")),
-    ("session_chat", ("POST", "/api/sessions/{session_id}/chat")),
-    ("session_chat_stream", ("POST", "/api/sessions/{session_id}/chat/stream")),
-    ("session_btw", ("POST", "/api/sessions/{session_id}/btw", "session_side_question")),
-    ("session_model_lock", ("POST", "/api/sessions/{session_id}/model")),
-    ("files_download", ("GET", "/v1/files")),
-    ("files_upload", ("POST", "/v1/files")),
-    ("files_validate", ("POST", "/v1/files/validate")),
-)
+# /v1/capabilities tables live in the sibling topic module (code-health FILE_LINES remedy).
+from gateway.platforms.api_server_capabilities import _CAPABILITY_ENDPOINTS, _STATIC_FEATURE_FLAGS
+
 
 
 def _approval_event_choices(*, smart_denied: bool, allow_session: bool, allow_permanent: bool) -> list[str]:
@@ -3096,7 +3059,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
 
         # Reasoning deltas coalesce before they reach the wire (``api_server_carries``):
         # per-token frames would inflate the replayable run stream in proportion to tokens.
-        from gateway.platforms.api_server_carries import ReasoningCoalescer
+        from gateway.platforms.api_server_carries import ReasoningCoalescer, reasoning_display_kw
         _reasoning_coalescer = ReasoningCoalescer(events.enqueue, message_id)
         _flush_reasoning = _reasoning_coalescer.flush
 
@@ -3133,17 +3096,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 self._set_run_status(run_id, "running", last_event="run.started")
                 await queue.put(_event_payload("message.started", {"message": {"id": message_id, "role": "assistant"}}))
                 history = await self._conversation_history_for_session(session_id)
-                # Reasoning is emitted only when this surface's display gate says
-                # so. display.show_reasoning is the sole authority (regression
-                # #121524 keeps it independent of display.tool_progress); the
-                # fallback is False so an unconfigured gateway is unchanged.
-                try:
-                    from hermes_cli.config import load_config as _load_cfg_display
-                    _show_reasoning = resolve_display_setting(
-                        await asyncio.to_thread(_load_cfg_display), "api_server", "show_reasoning", False)
-                except Exception:
-                    _show_reasoning = False
-                _reasoning_kw = {"reasoning_callback": _reasoning_coalescer.on_delta} if _show_reasoning else {}
+                # Display gate + kwargs come from ``api_server_carries`` (FILE_LINES cap).
+                _reasoning_kw = await reasoning_display_kw(_reasoning_coalescer)
                 result, usage = await self._run_agent(
                     conversation_history=history, stream_delta_callback=_delta,
                     tool_progress_callback=_tool_progress, interim_assistant_callback=_commentary,

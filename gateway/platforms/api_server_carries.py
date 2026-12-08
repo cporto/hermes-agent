@@ -136,3 +136,24 @@ class ReasoningCoalescer:
             self._enqueue("tool.progress", {"message_id": self._message_id,
                                             "tool_name": "_thinking",
                                             "delta": text})
+
+
+async def reasoning_display_kw(coalescer: ReasoningCoalescer) -> dict:
+    """``_run_agent`` kwargs enabling reasoning streaming only when this surface's display
+    gate says so. display.show_reasoning is the sole authority (regression #121524 keeps it
+    independent of display.tool_progress); the fallback is {} so an unconfigured gateway is
+    unchanged. Config I/O runs off-loop; an unreadable config is logged with its traceback
+    and the gate stays off (deliberate fail-open boundary: never break the SSE turn)."""
+    import asyncio
+    import logging
+
+    from gateway.display_config import resolve_display_setting
+    from hermes_cli.config import load_config
+
+    try:
+        show = resolve_display_setting(
+            await asyncio.to_thread(load_config), "api_server", "show_reasoning", False)
+    except Exception as err:
+        logging.getLogger(__name__).warning("show_reasoning display gate unreadable: %s", err, exc_info=True)
+        show = False
+    return {"reasoning_callback": coalescer.on_delta} if show else {}

@@ -422,7 +422,11 @@ async def _persist_context_usage(adapter, admitted, usage):
                         usage['context_source'] = _fields.get('context_source') or 'provider_usage'
                         used = _used
             except Exception:
-                used = None  # re-derive is best-effort; never break the turn
+                # Deliberate fail-open boundary: the authoritative occupancy probe is a
+                # best-effort enrichment and must never break the turn; keep the traceback.
+                logging.getLogger(__name__).warning(
+                    "authoritative occupancy probe failed; falling back to raw usage", exc_info=True)
+                used = None
         if not used:
             return
         used = max(0, int(used))
