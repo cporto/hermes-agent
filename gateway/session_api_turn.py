@@ -211,8 +211,8 @@ async def _settle_stop_word(adapter, authority, admitted, kwargs):
         pass  # fail-safe: the stop admission is still settled as cancelled below
     # Settle THIS admission as cancelled so the stop word is never forwarded to the model.
     import uuid
-    from gateway.session_contract import Principal
-    actor = Principal('api', authority_.profile_id,
+    from gateway.session_contract import SessionActor
+    actor = SessionActor('api', authority_.profile_id,
                       frozenset({'session:submit', 'session:control'}), 'api-stop:' + uuid.uuid4().hex)
     try:
         await authority_.cancel_queued(actor, ref, row['admission_id'])
