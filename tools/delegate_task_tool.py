@@ -72,6 +72,8 @@ _DESCRIPTION_HEAD = (
     "persist_on_release=True); /stop, /new, or process exit halts running subagents (whole tree); each returns an "
     "'interrupted' completion with partial output.\n\n"
     "RULES:\n"
+    "- Spawning REQUIRES `tasks` (one entry per subagent; a single task is a one-entry array). `subagent_id`/`message` "
+    "are for live control of RUNNING children only; a spawn ignores them.\n"
     "- Children know nothing of this conversation: pass everything needed via 'context', including any required "
     "output language, tone, or style (e.g. \"respond in Chinese\").\n"
     "- Child summaries are SELF-REPORTS, not verified facts: a child claiming \"uploaded successfully\" or "

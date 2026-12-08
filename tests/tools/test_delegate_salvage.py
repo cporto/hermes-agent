@@ -14,7 +14,7 @@ import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
-from tools.delegate_tool import delegate_task
+from agent.subagents.spawn import delegate_task
 
 
 def _make_mock_parent(depth=0):
@@ -52,10 +52,10 @@ class TestWeakModelSalvage(unittest.TestCase):
             return sentinel
 
         parent = kwargs.pop("parent", None) or _make_mock_parent()
-        with patch("tools.delegate_tool_config._load_config",
+        with patch("agent.subagents.config._load_config",
                    return_value={"max_spawn_depth": 2}), \
-             patch("tools.delegate_tool_routes._resolve_delegation_credentials") as mock_creds, \
-             patch("tools.delegate_tool._run_batch", side_effect=fake_run_batch):
+             patch("agent.subagents.routes._resolve_delegation_credentials") as mock_creds, \
+             patch("agent.subagents.spawn._run_batch", side_effect=fake_run_batch):
             mock_creds.return_value = {
                 "provider": None, "base_url": None,
                 "api_key": None, "api_mode": None, "model": None,
