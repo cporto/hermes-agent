@@ -1093,8 +1093,11 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
     from agent.redact import redact_approval_display
 
     smart_denied = False
+    # Opted-in api_server run with a registered card: the guardian never decides for the human.
+    human_can_answer_card = (approval_context._is_api_interactive_approval_opted_in()
+                             and _gateway_notify_cb(session_key) is not None)
     manual_only = not SMART_MANUAL_ONLY_DESCRIPTIONS.isdisjoint(pattern_keys)
-    if smart and not manual_only:
+    if smart and not human_can_answer_card and not manual_only:
         result, smart_denied = _smart_gate(spec, command, description, pattern_key, pattern_keys,
                                            session_key, human_present=is_cli or is_gateway or is_ask)
         if result is not None:
