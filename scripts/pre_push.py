@@ -179,14 +179,36 @@ def _is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
 
 
 def _try_default_base(repo: Path, tip: str) -> str | None:
-    """Merge-base with ``origin/main`` (or ``main`` when distinct from ``tip``)."""
+    """Merge-base with the newest known ``main``-shaped remote ref that is an ancestor of ``tip``.
+
+    One candidate per remote (``origin/main``, ``main``, any ``*/main``): a fork clone whose
+    ``origin/main`` is a stale line would otherwise resolve a base thousands of commits behind
+    the pushed tip and diff the whole divergence on every new-branch push (300s timeout on a
+    branch derived from the upstream tip). The newest merge-base that is an ancestor of the tip
+    is the branch's real derivation point; ties/degenerate cases keep the origin/main behavior.
+    """
+    refs = [r.strip() for r in gitio.git(
+        repo, "for-each-ref", "--format=%(refname)", "refs/remotes/*/main", "refs/heads/main",
+        check=False).splitlines() if r.strip()]
+    if "refs/remotes/origin/main" not in refs:
+        refs.append("refs/remotes/origin/main")
+    best: str | None = None
+    best_ts = -1.0
+    for ref in dict.fromkeys(refs):
+        mb = gitio.git(repo, "merge-base", tip, ref, check=False).strip()
+        if not mb or mb == tip or not _is_ancestor(repo, mb, tip):
+            continue
+        ts_raw = gitio.git(repo, "show", "-s", "--format=%ct", mb, check=False).strip()
+        try:
+            ts = float(ts_raw)
+        except ValueError:
+            ts = -1.0
+        if ts >= best_ts:
+            best, best_ts = mb, ts
+    if best is not None:
+        return best
     mb = gitio.git(repo, "merge-base", tip, "origin/main", check=False).strip()
-    if mb:
-        return mb
-    mb = gitio.git(repo, "merge-base", tip, "main", check=False).strip()
-    if mb and mb != tip:
-        return mb
-    return None
+    return mb or None
 
 
 def _resolve_push_base(
