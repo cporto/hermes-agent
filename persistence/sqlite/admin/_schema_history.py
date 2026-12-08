@@ -223,6 +223,10 @@ SCHEMA_HISTORY: dict[str, _TableHistory] = {
             ('+', 'complete', 'hidden'),
             ('+', 'context_usage', 'complete'),
         )),
+        # Explicit tri-state project membership (NULL=infer, ""=detached, "<id>"=assigned).
+        # Upstream shipped this as its own '34'; the fork already used '34' for the carry above,
+        # so it renumbers to '35' here (replay order unchanged; collisions noted in DECISIONS).
+        ('35 2026-12-02T22:00Z fix/project-membership-sync', (('+', 'project_id', 'prompt_cache_clock'),)),
         ),
     ),
     "messages": _TableHistory(

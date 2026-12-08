@@ -16,7 +16,7 @@ from aiohttp import ClientSession
 
 from gateway.config import PlatformConfig
 from gateway.platforms.api_server import APIServerAdapter
-from tools import clarify_gateway as clarify_mod
+from approval import clarify_gateway as clarify_mod
 
 
 def _auth(key: str) -> dict:

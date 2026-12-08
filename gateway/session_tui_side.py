@@ -17,6 +17,7 @@ import threading
 import uuid
 
 from gateway.session_busy_controls import authorize
+from gateway.session_contract import SUBSCRIPTION_REQUIRED
 from persistence.core.errors import AuthorityRefusal
 
 logger = logging.getLogger(__name__)
@@ -43,7 +44,7 @@ def _admit(connection, ref, params, prefix, required='text', optional=()):
     authorize(connection, ref, params, 'session:submit')
     # The answer rides this connection's event subscription, like a submit's reply.
     if ref.session_id not in connection.subscriptions:
-        raise AuthorityRefusal('permission_denied')
+        raise AuthorityRefusal('permission_denied', **SUBSCRIPTION_REQUIRED)
     authority._require_admission_open()
     from gateway.session_policy import policy_for_source
     live = authority.sessions[ref.session_id]
@@ -60,7 +61,7 @@ def _side_scope(authority, policy, task_id):
     from gateway.session_authorities import owner_scope, served_profile_name
     from gateway.session_context import clear_session_vars, set_session_vars
     from gateway.session_policy import bind_turn_workspace, policy_scope, unbind_turn_workspace
-    from tools.environments.local import _is_routed_home
+    from terminal_backends.local import _is_routed_home
     # The owning profile, as its own turns bind it: a served secondary by its name, so persistent
     # Docker keys ITS workspace container (never the launch profile's live one for the same folder);
     # the launch home binds none, like its ``agent:main`` turns.
@@ -137,7 +138,7 @@ def _spawn(authority, ref, task_id, event_type, body, extra=None, holder=None, b
     completes it with the answer, or with the failure the ``error:`` text was rendered from, so the
     HTTP response awaits the very run the ledger counts. A caller that gave up first cancels the
     bridge; the run itself still unwinds here and publishes on the session."""
-    from gateway.session_runtime_workers import persist_work_count
+    from gateway.session_runtime_workers import persist_work_count, publish_work_count
     extra = extra or {}
     ledger = getattr(authority, '_side_agents', None)
     if ledger is None:
@@ -188,7 +189,7 @@ def _spawn(authority, ref, task_id, event_type, body, extra=None, holder=None, b
     except BaseException:
         ledger.pop(thread, None)
         raise
-    persist_work_count(authority)
+    publish_work_count(authority)
     return {'task_id': task_id}
 
 
