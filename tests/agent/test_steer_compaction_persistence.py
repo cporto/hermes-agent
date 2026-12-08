@@ -41,7 +41,9 @@ def test_flushed_steer_keeps_one_display_identity_across_compactions(tmp_path):
         db.messages.compact(session_id, [NewMessage.from_live(dict(steer))])
 
     physical = transcript_rows(db, session_id, TranscriptRead(view=TranscriptView.ALL))
-    assert len([row for row in physical if row["display_kind"] == "steer"]) == 3
+    # A no-op compaction keeps the already-live leading row in place (#82956): one physical steer row,
+    # not one re-inserted copy per pass.
+    assert len([row for row in physical if row["display_kind"] == "steer"]) == 1
     visible = transcript_rows(db, session_id, TranscriptRead(view=TranscriptView.DISPLAY))
     assert [(row["display_kind"], row["content"]) for row in visible] == [
         ("steer", steer["content"]),

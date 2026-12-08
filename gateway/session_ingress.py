@@ -368,12 +368,23 @@ async def execute_admission(authority, ref, row):
                 # Committed media resolves under the owning profile's home, like admission did.
                 prepared = prepare_api_execution(authority, ref, row['payload'])
                 api_execution.set(prepared)
+                if prepared.get('client_message_id'):
+                    # Carry the client idempotency key onto the event so it reaches the persisted
+                    # user row's display_metadata (via display_metadata_for_event) and is echoed
+                    # back for the client's exact-id match.
+                    event.metadata['client_message_id'] = prepared['client_message_id']
                 if isinstance(event.text, list):
                     # The durable transcript keeps the committed media references (the same
                     # ``[Image attached ...]`` hints native transports persist), not only the caption.
                     event.text = '\n'.join(part['text'] for part in prepared['content'] if part.get('type') == 'text')
                 event.allow_gateway_control = False
                 event.internal = True  # trust comes from the private binding and preclaim, never client JSON
+                event._api_server_chat_turn = True  # real admitted api_server chat turn: user bubble, NOT machinery notice
+                if row['payload'].get('api_turn_v1', {}).get('display_kind') == 'internal_notification':
+                    # A gateway wake self-post (private-bound, client cannot author this kind) marks
+                    # its persisted user row as a notice so display_kind_for_event/run_turn_prepare
+                    # keep it out of the user-bubble timeline. Real client turns carry no such field.
+                    event.metadata['display_kind'] = 'internal_notification'
             response = await authority.runner._handle_message(event)
             result = captured.get('terminal_result', captured.get('result'))
             if result is None:

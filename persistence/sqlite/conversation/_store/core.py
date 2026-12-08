@@ -108,6 +108,7 @@ def _strip_stale_tool_call_markers(messages: list[dict[str, Any]]) -> list[dict[
 
 _AUTO_PRUNE_STALE_OPEN_SOURCES: tuple[str, ...] = (
     "cli", "cron", "kanban", "acp", "api_server", "subagent", "tool", "recovered",
+    "webui",  # viewer/self-owned UI rows join the sweep like api_server; telegram stays excluded (#60609)
 )
 
 
@@ -192,7 +193,7 @@ _CONVERSATION_ROW_COLUMNS = (
     "finish_reason, reasoning, reasoning_content, reasoning_details, "
     "codex_reasoning_items, codex_message_items, platform_message_id, observed, "
     "_compressed_summary, timestamp, token_count, active, api_content, display_kind, display_metadata, message_uid, "
-    "absorbed_message_uids, tool_call_uids, tool_call_uid"
+    "absorbed_message_uids, tool_call_uids, tool_call_uid, attachments"
 )
 
 

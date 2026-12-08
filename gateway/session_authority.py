@@ -1241,6 +1241,11 @@ class SessionAuthority:
         from gateway.run_plugin_injection import wake_background_wait
         wake_background_wait(self, ref, person_input=True)  # a Stop never sits out a plugin turn's grace
         if agent is not None:
+            # S3 Continue=Resume: the checkpoint is persisted at the TURN SETTLE site (where the
+            # tool loop has stamped it, keyed by the same session_key the continue path reads) —
+            # NOT here: request_hard_interrupt only sets an async flag, so persisting here races
+            # the executor that stamps the pending tool calls, and live.route is a different key
+            # than the continue lookup. See _maybe_persist_resume_checkpoint in api_server._run.
             request_hard_interrupt(agent)
         return self._handle(ref)
 
@@ -1802,6 +1807,29 @@ class SessionAuthority:
         if released is not None and not (self.runner._draining or self.retiring):
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(released.wait(), _MARKER_RELEASE_WAIT_S)
+
+
+def _persist_resume_checkpoint_on_interrupt(store, agent, session_key: str) -> None:
+    """Persist the agent's stamped S3 resume checkpoint (interrupt-during-tool-round) to the
+    durable, session-keyed store. Clear the agent's in-memory stamp so a later (already-started)
+    stop can't double-write. Never raises into the interrupt path. Call AFTER the tool loop has
+    actually stamped the checkpoint (i.e. after run_conversation returns interrupted), not before
+    the interrupt sets its async flag, and with the SAME session_key the continue path reads."""
+    try:
+        checkpoint = getattr(agent, "_s3_pending_resume_checkpoint", None)
+        if store is None or not checkpoint:
+            return
+        set_resume = getattr(store, "set_resume_checkpoint", None)
+        if callable(set_resume):
+            set_resume(session_key, checkpoint)
+        # One-shot: consume the in-memory stamp regardless of persistence outcome.
+        try:
+            agent._s3_pending_resume_checkpoint = None
+        except Exception:
+            pass
+    except Exception:
+        # Best-effort resume marker: never break the stop/cancel path.
+        return
 
 
 def backfill_legacy_session_owners(store):

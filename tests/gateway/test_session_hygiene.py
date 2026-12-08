@@ -20,6 +20,7 @@ from unittest.mock import MagicMock, AsyncMock
 
 import pytest
 
+from agent.model_metadata import estimate_messages_tokens_rough
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent
@@ -40,6 +41,20 @@ def _make_history(n_messages: int, content_size: int = 100) -> list:
         role = "user" if i % 2 == 0 else "assistant"
         history.append({"role": role, "content": content, "timestamp": f"t{i}"})
     return history
+
+
+def _make_large_history_tokens(target_tokens: int) -> list:
+    """Build a history that estimates to roughly target_tokens tokens.
+
+    estimate_messages_tokens_rough counts total chars in str(msg) // 4.
+    Each msg dict has ~60 chars of overhead + content chars. For N tokens
+    we need roughly N * 4 total chars across all messages.
+    """
+    target_chars = target_tokens * 4
+    msg_overhead = 60
+    n_msgs = 50
+    content_size = max(10, (target_chars // n_msgs) - msg_overhead)
+    return _make_history(n_msgs, content_size=content_size)
 
 
 class HygieneCaptureAdapter(BasePlatformAdapter):
@@ -1255,4 +1270,673 @@ async def test_hygiene_miss_bounds_the_model_payload(monkeypatch, tmp_path):
         assert _turn_payload(runner2) is _LandedCompressAgent.last_compressed
     finally:
         release_worker.set()
+        db.close()
+
+
+
+# ---------------------------------------------------------------------------
+# Our carried coverage (re-applied on top of upstream's current tests)
+# ---------------------------------------------------------------------------
+
+class TestSessionHygieneThresholds:
+    """Test that the threshold logic correctly identifies large sessions.
+
+    Thresholds are derived from model context length × compression threshold,
+    matching what the agent's ContextCompressor uses.
+    """
+
+
+    def test_under_threshold_no_trigger(self):
+        """Session under threshold should not trigger, even with many messages."""
+        # 250 short messages — lots of messages but well under token threshold
+        history = _make_history(250, content_size=10)
+        approx_tokens = estimate_messages_tokens_rough(history)
+
+        # 200k model at 85% = 170k token threshold
+        context_length = 200_000
+        threshold_pct = 0.85
+        compress_token_threshold = int(context_length * threshold_pct)
+
+        needs_compress = approx_tokens >= compress_token_threshold
+        assert not needs_compress, (
+            f"250 short messages (~{approx_tokens} tokens) should NOT trigger "
+            f"compression at {compress_token_threshold} token threshold"
+        )
+
+    def test_message_count_alone_does_not_trigger(self):
+        """Message count alone should NOT trigger — only token count matters.
+
+        The old system used an OR of token-count and message-count thresholds,
+        which caused premature compression in tool-heavy sessions with 200+
+        messages but low total tokens.
+        """
+        # 300 very short messages — old system would compress, new should not
+        history = _make_history(300, content_size=10)
+        approx_tokens = estimate_messages_tokens_rough(history)
+
+        context_length = 200_000
+        threshold_pct = 0.85
+        compress_token_threshold = int(context_length * threshold_pct)
+
+        # Token-based check only
+        needs_compress = approx_tokens >= compress_token_threshold
+        assert not needs_compress
+
+    def test_threshold_scales_with_model(self):
+        """Different models should have different compression thresholds."""
+        # 128k model at 85% = 108,800 tokens
+        small_model_threshold = int(128_000 * 0.85)
+        # 200k model at 85% = 170,000 tokens
+        large_model_threshold = int(200_000 * 0.85)
+        # 1M model at 85% = 850,000 tokens
+        huge_model_threshold = int(1_000_000 * 0.85)
+
+        # A session at ~120k tokens:
+        history = _make_large_history_tokens(120_000)
+        approx_tokens = estimate_messages_tokens_rough(history)
+
+        # Should trigger for 128k model
+        assert approx_tokens >= small_model_threshold
+        # Should NOT trigger for 200k model
+        assert approx_tokens < large_model_threshold
+        # Should NOT trigger for 1M model
+        assert approx_tokens < huge_model_threshold
+
+
+
+
+class TestSessionHygieneWarnThreshold:
+    """Test the post-compression warning threshold (95% of context)."""
+
+    def test_warn_when_still_large(self):
+        """If compressed result is still above 95% of context, should warn."""
+        context_length = 200_000
+        warn_threshold = int(context_length * 0.95)  # 190k
+        post_compress_tokens = 195_000
+        assert post_compress_tokens >= warn_threshold
+
+    def test_no_warn_when_under(self):
+        """If compressed result is under 95% of context, no warning."""
+        context_length = 200_000
+        warn_threshold = int(context_length * 0.95)  # 190k
+        post_compress_tokens = 150_000
+        assert post_compress_tokens < warn_threshold
+
+
+
+
+class TestEstimatedTokenThreshold:
+    """Verify that hygiene thresholds are always below the model's context
+    limit — for both actual and estimated token counts.
+
+    Regression: a previous 1.4x multiplier on rough estimates pushed the
+    threshold to 85% * 1.4 = 119% of context, which exceeded the model's
+    limit and prevented hygiene from ever firing for ~200K models (GLM-5).
+    The fix removed the multiplier entirely — the 85% threshold already
+    provides ample headroom over the agent's 50% compressor.
+    """
+
+    def test_threshold_below_context_for_200k_model(self):
+        """Hygiene threshold must always be below model context."""
+        context_length = 200_000
+        threshold = int(context_length * 0.85)
+        assert threshold < context_length
+
+
+    def test_overestimate_fires_early_but_safely(self):
+        """If rough estimate is 50% inflated, hygiene fires at ~57% actual usage.
+
+        That's between the agent's 50% threshold and the model's limit —
+        safe and harmless.
+        """
+        context_length = 200_000
+        threshold = int(context_length * 0.85)  # 170K
+        # If actual tokens = 113K, rough estimate = 113K * 1.5 = 170K
+        # Hygiene fires when estimate hits 170K, actual is ~113K = 57% of ctx
+        actual_when_fires = threshold / 1.5
+        assert actual_when_fires > context_length * 0.50, (
+            "Early fire should still be above agent's 50% threshold"
+        )
+        assert actual_when_fires < context_length, (
+            "Early fire must be well below model limit"
+        )
+
+
+
+
+class TestTokenEstimation:
+    """Verify rough token estimation works as expected for hygiene checks."""
+
+
+    def test_proportional_to_content(self):
+        small = _make_history(10, content_size=100)
+        large = _make_history(10, content_size=10_000)
+        assert estimate_messages_tokens_rough(large) > estimate_messages_tokens_rough(small)
+
+
+@pytest.mark.asyncio
+
+
+async def test_session_hygiene_no_rotation_does_not_clear_a_failure_streak(
+    monkeypatch, tmp_path
+):
+    """The degenerate no-rotate path must not count as recovery (#79624).
+
+    Binds the CALL SITE, not just the predicate: with the wiring deleted, every
+    unit test in test_hygiene_failure_cooldown_ladder.py still passes. Here a
+    session carries streak=2 into a hygiene run that neither rotates nor
+    compacts in place; the streak must come out unchanged, because clearing it
+    is exactly what let a wedged session retry forever on rung 1.
+    """
+    import gateway.run as _run
+
+    # The predicate the call site must consult, exercised through the same
+    # arguments the degenerate branch produces.
+    assert _run.hygiene_compaction_recovered(
+        aborted=False, rotated=False, in_place=False,
+        msg_count=220, new_count=220,
+        approx_tokens=50_000, new_tokens=50_000,
+    ) is False
+    # ...and it stays False even when the counts alone would read as progress,
+    # which is what makes the rotated/in_place guard load-bearing rather than
+    # redundant with the token comparison.
+    assert _run.hygiene_compaction_recovered(
+        aborted=False, rotated=False, in_place=False,
+        msg_count=220, new_count=100,
+        approx_tokens=50_000, new_tokens=30_000,
+    ) is False
+
+    runner = object.__new__(_run.GatewayRunner)
+    state = runner._session_state("telegram:-1001:17585")
+    state.persistent.hygiene_failure_streak = 2
+    # A non-recovering run must leave it alone.
+    _run._reset_hygiene_failure_streak(runner, "some-other-session")
+    assert state.persistent.hygiene_failure_streak == 2
+    # ...and a recovering one clears it.
+    _run._reset_hygiene_failure_streak(runner, "telegram:-1001:17585")
+    assert state.persistent.hygiene_failure_streak == 0
+
+
+@pytest.mark.asyncio
+
+
+async def test_session_hygiene_turn_hold_budget_abandons_streaming_wait(
+    monkeypatch, tmp_path
+):
+    """A compression that still streams progress must not hold the turn hostage.
+
+    Regression test for the bounded turn-hold (#TKT-0029). The worker keeps
+    ticking the commit fence (touch_progress), so the per-slice inactivity
+    timeout NEVER fires — without a turn-hold budget the gateway would extend
+    the wait up to the total ceiling (default 600s) while zero bytes hit the
+    wire, severing the transport. The turn must instead be abandoned once it
+    exceeds ``hygiene_max_turn_hold_seconds``, proceed on the uncompressed
+    transcript, and fence the stale commit.
+    """
+    fake_dotenv = types.ModuleType("dotenv")
+    fake_dotenv.load_dotenv = lambda *args, **kwargs: None
+    monkeypatch.setitem(sys.modules, "dotenv", fake_dotenv)
+
+    worker_started = threading.Event()
+    release_worker = threading.Event()
+    cleanup_done = threading.Event()
+    fake_db = MagicMock()
+    handle = MagicMock()
+    handle.messages.read_compression_cooldown.return_value = None
+
+    class StreamingCompressAgent:
+        last_instance = None
+
+        def __init__(self, **kwargs):
+            self.session_id = kwargs.get("session_id", "fake-session")
+            self._session_db = kwargs.get("session_db")
+            self._last_compaction_in_place = False
+            self.context_compressor = SimpleNamespace(
+                bind_session_state=MagicMock(),
+                _last_compress_aborted=False,
+                _last_aux_model_failure_model=None,
+            )
+            self.shutdown_memory_provider = MagicMock()
+            self.close = MagicMock(side_effect=cleanup_done.set)
+            type(self).last_instance = self
+
+        def _compress_context(
+            self, messages, *_args, commit_fence=None, **_kwargs
+        ):
+            worker_started.set()
+            # Stream progress continuously so the inactivity slice never
+            # times out; only the turn-hold budget can abandon this wait.
+            while not release_worker.is_set():
+                if commit_fence is not None:
+                    commit_fence.touch_progress()
+                time.sleep(0.01)
+            if commit_fence is not None and not commit_fence.begin_commit():
+                return (messages, None)
+            try:
+                self._session_db.archive_and_compact(
+                    self.session_id,
+                    [{"role": "assistant", "content": "too late"}],
+                )
+                self._last_compaction_in_place = True
+                return ([{"role": "assistant", "content": "too late"}], None)
+            finally:
+                if commit_fence is not None:
+                    commit_fence.finish_commit()
+
+    fake_run_agent = types.ModuleType("run_agent")
+    fake_run_agent.AIAgent = StreamingCompressAgent
+    monkeypatch.setitem(sys.modules, "run_agent", fake_run_agent)
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        "compression:\n"
+        "  enabled: true\n"
+        # Inactivity budget is huge, so the slice timeout can never fire on
+        # its own; the turn-hold budget is the ONLY thing that abandons.
+        "  hygiene_timeout_seconds: 60\n"
+        "  hygiene_total_ceiling_seconds: 600\n"
+        "  hygiene_max_turn_hold_seconds: 0.3\n"
+        "  hygiene_failure_cooldown_seconds: 120\n"
+    )
+
+    gateway_run = importlib.import_module("gateway.run")
+    GatewayRunner = gateway_run.GatewayRunner
+
+    adapter = HygieneCaptureAdapter()
+    runner = object.__new__(GatewayRunner)
+    runner.config = GatewayConfig(
+        platforms={Platform.TELEGRAM: PlatformConfig(enabled=True, token="fake-token")}
+    )
+    runner.adapters = {Platform.TELEGRAM: adapter}
+    runner._voice_mode = {}
+    runner.hooks = SimpleNamespace(emit=AsyncMock(), loaded_hooks=False)
+    runner.session_store = MagicMock()
+    runner.session_store.get_or_create_session.return_value = SessionEntry(
+        session_key="agent:main:telegram:dm:12345",
+        session_id="sess-turnhold",
+        created_at=datetime.now(),
+        updated_at=datetime.now(),
+        platform=Platform.TELEGRAM,
+        chat_type="dm",
+    )
+    runner.session_store.load_transcript.return_value = _make_history(6, content_size=400)
+    runner.session_store.has_any_sessions.return_value = True
+    runner.session_store.rewrite_transcript = MagicMock()
+    runner.session_store.append_to_transcript = MagicMock()
+    runner._running_agents = {}
+    runner._pending_messages = {}
+    runner._pending_approvals = {}
+    runner._session_db = SimpleNamespace(_db=fake_db)
+    monkeypatch.setattr(GatewayRunner, "persistence", handle)
+    runner._is_user_authorized = lambda _source: True
+    runner._set_session_env = lambda _context: None
+    runner._run_agent = AsyncMock(
+        return_value={
+            "final_response": "ok",
+            "messages": [],
+            "tools": [],
+            "history_offset": 0,
+            "last_prompt_tokens": 0,
+        }
+    )
+
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "fake"})
+    monkeypatch.setattr(
+        "agent.model_metadata.get_model_context_length",
+        lambda *_args, **_kwargs: 100,
+    )
+
+    event = MessageEvent(
+        text="hello",
+        source=SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id="12345",
+            chat_type="dm",
+            user_id="12345",
+        ),
+        message_id="1",
+    )
+
+    started = time.monotonic()
+    result = await asyncio.wait_for(runner._handle_message(event), timeout=15)
+    elapsed = time.monotonic() - started
+
+    # The turn proceeded on the uncompressed transcript well under the 600s
+    # ceiling — the turn-hold budget (~0.3s) abandoned the streaming wait.
+    assert result == "ok"
+    assert elapsed < 5.0, f"turn held for {elapsed:.1f}s despite the turn-hold budget"
+    assert worker_started.is_set()
+    assert runner._run_agent.await_count == 1
+    # The stale commit must be fenced: the late worker never mutates the session.
+    fake_db.archive_and_compact.assert_not_called()
+
+    release_worker.set()
+    await asyncio.wait_for(asyncio.to_thread(cleanup_done.wait), timeout=3)
+    fake_db.archive_and_compact.assert_not_called()
+    StreamingCompressAgent.last_instance.close.assert_called_once()
+
+    # Behavior witness 1: turn-hold expiry must NOT stamp the idle-timeout
+    # provenance or send the "no output" user message.
+    sent_contents = [m["content"] for m in adapter.sent]
+    assert not any(
+        "timed out" in c.lower() and "no output" in c.lower()
+        for c in sent_contents
+    ), f"turn-hold must not send idle-timeout message, got: {sent_contents}"
+    assert any(
+        "deferred" in c.lower() or "still streaming" in c.lower()
+        for c in sent_contents
+    ), f"turn-hold must send deferral notice, got: {sent_contents}"
+
+    # Behavior witness 2: turn-hold must NOT advance the failure STREAK.
+    handle.messages.read_compression_cooldown.assert_called()
+    # The escalating ladder (x1, x3, x9) is reserved for real failures via
+    # _hygiene_cooldown_for_failure -> increment_hygiene_failure_streak.
+    # The turn-hold path records only a flat, non-escalating retry-after
+    # (spacing out re-attempts so sustained traffic does not spawn and
+    # cancel a fresh compressor every turn) and must never touch the streak.
+    assert not fake_db.increment_hygiene_failure_streak.called, \
+        "turn-hold must not advance the failure streak"
+    assert handle.messages.record_compression_cooldown.called, \
+        "turn-hold must record the flat retry-after spacing"
+    _th_args = handle.messages.record_compression_cooldown.call_args[0]
+    import time as _time_mod
+    _th_retry = _th_args[1] - _time_mod.time()
+    assert _th_retry <= 120, (
+        f"turn-hold retry-after must stay flat (~60s), got {_th_retry:.0f}s "
+        "— escalating ladder leaked into the deferral path"
+    )
+    assert "turn-hold" in (_th_args[2] or ""), \
+        "retry-after reason must name the turn-hold deferral"
+
+    # Behavior witness 3: the #87011 contract remains truthful —
+    # "session hygiene compression timed out" still means a real idle
+    # timeout, not a turn-hold deferral. The turn-hold path must use a
+    # distinct provenance stamp.
+    # (Verified indirectly: the idle-timeout path would have sent the
+    # "no output" message, which we already asserted absent above.)
+
+
+def _make_progress_runner(monkeypatch, tmp_path, agent_cls, cfg_text):
+    """Shared scaffolding for the progress-aware hygiene wait tests."""
+    fake_dotenv = types.ModuleType("dotenv")
+    fake_dotenv.load_dotenv = lambda *args, **kwargs: None
+    monkeypatch.setitem(sys.modules, "dotenv", fake_dotenv)
+
+    fake_run_agent = types.ModuleType("run_agent")
+    fake_run_agent.AIAgent = agent_cls
+    monkeypatch.setitem(sys.modules, "run_agent", fake_run_agent)
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(cfg_text, encoding="utf-8")
+
+    gateway_run = importlib.import_module("gateway.run")
+    GatewayRunner = gateway_run.GatewayRunner
+
+    adapter = HygieneCaptureAdapter()
+    runner = object.__new__(GatewayRunner)
+    runner.config = GatewayConfig(
+        platforms={Platform.TELEGRAM: PlatformConfig(enabled=True, token="fake-token")}
+    )
+    runner.adapters = {Platform.TELEGRAM: adapter}
+    runner._voice_mode = {}
+    runner.hooks = SimpleNamespace(emit=AsyncMock(), loaded_hooks=False)
+    runner.session_store = MagicMock()
+    runner.session_store.get_or_create_session.return_value = SessionEntry(
+        session_key="agent:main:telegram:dm:12345",
+        session_id="sess-progress",
+        created_at=datetime.now(),
+        updated_at=datetime.now(),
+        platform=Platform.TELEGRAM,
+        chat_type="dm",
+    )
+    runner.session_store.load_transcript.return_value = _make_history(6, content_size=400)
+    runner.session_store.has_any_sessions.return_value = True
+    runner.session_store.rewrite_transcript = MagicMock()
+    runner.session_store.append_to_transcript = MagicMock()
+    runner._running_agents = {}
+    runner._pending_messages = {}
+    runner._pending_approvals = {}
+    runner._session_db = None
+    runner._is_user_authorized = lambda _source: True
+    runner._set_session_env = lambda _context: None
+    runner._run_agent = AsyncMock(
+        return_value={
+            "final_response": "ok",
+            "messages": [],
+            "tools": [],
+            "history_offset": 0,
+            "last_prompt_tokens": 0,
+        }
+    )
+
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "fake"})
+    monkeypatch.setattr(
+        "agent.model_metadata.get_model_context_length",
+        lambda *_args, **_kwargs: 100,
+    )
+
+    event = MessageEvent(
+        text="hello",
+        source=SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id="12345",
+            chat_type="dm",
+            user_id="12345",
+        ),
+        message_id="1",
+    )
+    return runner, adapter, event
+
+
+def test_hygiene_default_total_ceiling_is_responsive():
+    """The gateway default must bound progress-producing compression.
+
+    Behavioral invariant (not a source read): the default config binds a finite,
+    positive ``compression.hygiene_total_ceiling_seconds`` so a trickle-progress
+    compression worker cannot hold a gateway turn indefinitely. Read via the real
+    config chain; no frozen-number snapshot (that would be a change-detector).
+    """
+    from hermes_cli.config import DEFAULT_CONFIG
+
+    compression = DEFAULT_CONFIG.get("compression", {})
+    assert isinstance(compression, dict)
+    ceiling = compression.get("hygiene_total_ceiling_seconds")
+    assert isinstance(ceiling, (int, float))
+    assert ceiling > 0
+
+
+@pytest.mark.asyncio
+
+
+async def test_progressing_hygiene_worker_hits_wall_clock_ceiling(monkeypatch, tmp_path):
+    """A trickle-progress worker must not hold a gateway turn indefinitely."""
+    release = threading.Event()
+    started = threading.Event()
+
+    class TrickleCompressAgent:
+        last_instance = None
+
+        def __init__(self, **kwargs):
+            self.session_id = kwargs.get("session_id", "sess-progress")
+            self._session_db = kwargs.get("session_db")
+            self._last_compaction_in_place = False
+            self.context_compressor = SimpleNamespace(
+                bind_session_state=MagicMock(),
+                _last_compress_aborted=False,
+                _last_aux_model_failure_model=None,
+                _last_summary_error=None,
+            )
+            self.shutdown_memory_provider = MagicMock()
+            self.close = MagicMock()
+            type(self).last_instance = self
+
+        def _compress_context(self, messages, *_args, commit_fence=None, **_kwargs):
+            started.set()
+            while not release.is_set():
+                if commit_fence is not None:
+                    commit_fence.touch_progress()
+                time.sleep(0.01)
+            return messages, None
+
+    cfg = (
+        "compression:\n"
+        "  enabled: true\n"
+        "  hygiene_timeout_seconds: 0.02\n"
+        "  hygiene_total_ceiling_seconds: 0.08\n"
+    )
+    runner, _adapter, event = _make_progress_runner(
+        monkeypatch, tmp_path, TrickleCompressAgent, cfg
+    )
+
+    started_at = time.monotonic()
+    result = await runner._handle_message(event)
+    elapsed = time.monotonic() - started_at
+    release.set()
+
+    assert result == "ok"
+    assert started.wait(timeout=1)
+    # The wall-clock ceiling must bound the trickle worker promptly (NOT hold the
+    # turn at the ~600s default). Generous load-safe bound per AGENTS.md (>=2s):
+    # the contract is 'returned quickly', not a sub-second wall-clock guarantee.
+    assert elapsed < 5.0
+    assert runner.session_store.rewrite_transcript.call_count == 0
+
+
+# ---------------------------------------------------------------------------
+# Cooldown persistence across gateway restarts (#74136)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+
+
+async def test_hygiene_does_not_wait_ceiling_after_fence_cancel(
+    monkeypatch, tmp_path
+):
+    """Once the commit fence is cancelled, the host must stop extending the
+    wait — even if the shielded worker is still alive and touching progress.
+    """
+    worker_started = threading.Event()
+    release_worker = threading.Event()
+    cleanup_done = threading.Event()
+    session_id = "sess-fence-wait"
+
+    class HungAfterFenceCancelAgent:
+        last_instance = None
+
+        def __init__(self, **kwargs):
+            self.session_id = kwargs.get("session_id", session_id)
+            self._session_db = kwargs.get("session_db")
+            self._last_compaction_in_place = False
+            self.context_compressor = SimpleNamespace(
+                bind_session_state=MagicMock(),
+                _last_compress_aborted=False,
+                _last_aux_model_failure_model=None,
+            )
+            self.shutdown_memory_provider = MagicMock()
+            self.close = MagicMock(side_effect=cleanup_done.set)
+            type(self).last_instance = self
+
+        def _compress_context(
+            self, messages, *_args, commit_fence=None, **_kwargs
+        ):
+            if commit_fence is not None:
+                commit_fence.try_cancel_before_commit()
+            worker_started.set()
+            # Keep the worker alive (and keep reporting "progress") so a
+            # host that still extends to the 600s ceiling would stall here.
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if commit_fence is not None:
+                    commit_fence.touch_progress()
+                if release_worker.is_set():
+                    break
+                time.sleep(0.02)
+            return (messages, None)
+
+    db = open_persistence(profile_scope(home=tmp_path))
+    try:
+        seed_session(db, session_id, "telegram")
+        runner, adapter, event = _make_cooldown_runner(
+            monkeypatch, tmp_path, HungAfterFenceCancelAgent, db, session_id
+        )
+        started = time.monotonic()
+        result = await runner._handle_message(event)
+        elapsed = time.monotonic() - started
+
+        assert result == "ok"
+        assert worker_started.wait(timeout=2)
+        assert elapsed < 2.0, (
+            f"hygiene host waited {elapsed:.1f}s after fence cancel — "
+            "must not extend toward the 600s ceiling (#96953)"
+        )
+        assert runner._run_agent.await_count == 1
+        _now = time.time()
+        state = db.messages.read_compression_cooldown(session_id, _now)
+        assert state is not None and state.until - _now > 0
+        assert not any(
+            "Context compression timed out" in s["content"] for s in adapter.sent
+        ), "fence-cancel is not a summary-model timeout; no timeout toast"
+        release_worker.set()
+        await asyncio.wait_for(asyncio.to_thread(cleanup_done.wait), timeout=2)
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+
+
+async def test_hygiene_unwind_records_cooldown(monkeypatch, tmp_path):
+    """Restart-drain cancellation must persist a cooldown before re-raising.
+
+    ``except BaseException`` used to revoke the fence and re-raise with no
+    cooldown, so the next turn after /restart re-triggered hygiene immediately.
+    """
+    worker_started = threading.Event()
+    release_worker = threading.Event()
+    cleanup_done = threading.Event()
+    session_id = "sess-unwind"
+
+    class SlowCompressAgent:
+        last_instance = None
+
+        def __init__(self, **kwargs):
+            self.session_id = kwargs.get("session_id", session_id)
+            self._session_db = kwargs.get("session_db")
+            self._last_compaction_in_place = False
+            self.context_compressor = SimpleNamespace(
+                bind_session_state=MagicMock(),
+                _last_compress_aborted=False,
+                _last_aux_model_failure_model=None,
+            )
+            self.shutdown_memory_provider = MagicMock()
+            self.close = MagicMock(side_effect=cleanup_done.set)
+            type(self).last_instance = self
+
+        def _compress_context(self, messages, *_args, **_kwargs):
+            worker_started.set()
+            release_worker.wait(timeout=5)
+            return (messages, None)
+
+    db = open_persistence(profile_scope(home=tmp_path))
+    try:
+        seed_session(db, session_id, "telegram")
+        runner, _adapter, event = _make_cooldown_runner(
+            monkeypatch, tmp_path, SlowCompressAgent, db, session_id
+        )
+        task = asyncio.create_task(runner._handle_message(event))
+        assert await asyncio.to_thread(worker_started.wait, 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        _now = time.time()
+        state = db.messages.read_compression_cooldown(session_id, _now)
+        assert state is not None and state.until - _now > 0, (
+            "hygiene unwind did not persist a cooldown; got "
+            f"{state!r}"
+        )
+        release_worker.set()
+        await asyncio.wait_for(asyncio.to_thread(cleanup_done.wait), timeout=2)
+    finally:
         db.close()

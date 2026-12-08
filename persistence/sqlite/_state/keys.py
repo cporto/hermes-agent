@@ -66,7 +66,6 @@ def admission_fingerprint(*, canonical_target: str, payload: dict) -> str:
     ).encode('utf-8', errors='surrogatepass')
     return hashlib.sha256(encoded).hexdigest()
 
-
 def local_identity(profile_id, principal_id, request_id):
     """The deterministic session id of a LOCAL creation receipt."""
     identity = json.dumps([profile_id, principal_id, request_id], separators=(',', ':'))

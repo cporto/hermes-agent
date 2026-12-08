@@ -72,7 +72,7 @@ _REWIND_REFUSALS: dict[
 _MESSAGE_OPTIONALS = (
     "tool_name", "tool_call_id", "display_kind", "api_content", "platform_message_id", "effect_disposition",
     "finish_reason", "reasoning", "reasoning_content", "reasoning_details", "codex_reasoning_items",
-    "codex_message_items",    "token_count", "message_uid",
+    "codex_message_items",    "token_count", "message_uid", "attachments",
 )
 _SIDECARS = ("reasoning_details", "codex_reasoning_items", "codex_message_items")
 
@@ -236,7 +236,8 @@ def _message_record(row: Mapping[str, Any]) -> MessageRecord:
         tool_call_id=row.get("tool_call_id"), display_kind=row.get("display_kind"),
         compressed_summary=bool(row.get("_compressed_summary")),
         visibility=_visibility(row.get("active"), row.get("compacted")), api_content=row.get("api_content"),
-        display_metadata=metadata, platform_message_id=row.get("platform_message_id"),
+        display_metadata=metadata, attachments=row.get("attachments") or None,
+        platform_message_id=row.get("platform_message_id"),
         observed=bool(row.get("observed")), effect_disposition=row.get("effect_disposition"),
         finish_reason=row.get("finish_reason"), reasoning=row.get("reasoning"),
         reasoning_content=row.get("reasoning_content"),
@@ -323,7 +324,7 @@ class SQLiteMessageRepository:
                 timestamp=message.timestamp, api_content=message.api_content, display_kind=message.display_kind,
                 display_metadata=msg.get("display_metadata"),
                 turn_lease_holder=turn_lease_holder, turn_lease_ttl_seconds=turn_lease_ttl_seconds,
-                message_uid=message.message_uid))
+                message_uid=message.message_uid, attachments=msg.get("attachments")))
 
     def append_batch(self, session_id: SessionId, messages: Sequence[NewMessage], *,
                      turn_lease_holder: Optional[str] = None,
@@ -420,7 +421,10 @@ class SQLiteMessageRepository:
                 covered_ids=None if coverage is None else [int(i) for i in coverage.covered_ids],
                 unresolved_held=None if coverage is None else [_held_dict(m) for m in coverage.unresolved],
                 held_for_cas=None if held_for_cas is None else [_held_dict(m) for m in held_for_cas])
-        return CompactionResult(active_count=active, rows=tuple(_stamp(m, {}) for m in dicts))
+            # A leading row kept in place (#82956) was not restamped by the write: it takes its stored timestamp/uid.
+            kept = any(m.get("timestamp") is None or not m.get("message_uid") for m in dicts)
+            stored = {int(r["id"]): r for r in get_messages(holder, session_id)} if kept else {}
+        return CompactionResult(active_count=active, rows=tuple(_stamp(m, stored) for m in dicts))
 
     def rewrite_pruned_rows(self, session_id: SessionId, changes: Sequence[PrunedRowChange], *,
                             model_config_patch: Optional[Mapping[str, JsonValue]] = None,

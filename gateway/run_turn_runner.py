@@ -1141,10 +1141,22 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         from approval.gate import register_gateway_notify, unregister_gateway_notify
         from approval.context import reset_current_session_key, set_current_session_key
         ctx = self._ctx
+        from agent.resume_prelude import build_resume_prelude
+        from agent.stopwords import is_continue_word
         session_key = ctx.session_key or ""
-        token = set_current_session_key(session_key)
+        # An admitted API turn carries its turn-unique run_id (approval_session_key); the native
+        # producer binds it so the approval gate parks under run_id (resolved by the run-scoped
+        # FIFO leg). Fall back to the qualified session key for all other surfaces; register the
+        # notifier under both so the card renders and any park key is resolvable.
+        from gateway.session_api_turn import api_execution
         from gateway.run_turn_runner_approval_transport import approval_transport
-        register_gateway_notify(session_key, approval_transport(self))
+        api = api_execution.get()
+        approval_key = (api.get('approval_session_key') if api else None) or session_key
+        token = set_current_session_key(approval_key)
+        _approval_notify = approval_transport(self)
+        register_gateway_notify(session_key, _approval_notify)
+        if approval_key != session_key:
+            register_gateway_notify(approval_key, _approval_notify)
         try:
             run_message = self._native_image_run_message()
             api_message = _wrap_current_message_with_observed_context(run_message, observed_group_context)
@@ -1185,6 +1197,21 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             # turn so a restart-interrupted turn is recorded WITH its id for drain-window dedup.
             if ctx.inbound_message_id is not None:
                 kwargs["persist_user_platform_id"] = str(ctx.inbound_message_id)
+            # S3 Continue=Resume — READ side: a bare continue/resume API admission rehydrates the
+            # persisted interrupt checkpoint (the pending tool round) as a scripted prelude, so the
+            # resumed turn re-runs that round instead of a fresh follow-up. Keyed by ctx.session_key
+            # (the route) on both read and write; fail-safe when nothing is checkpointed/non-continue/
+            # prelude None/rejected by this agent.
+            _resumed_s3 = False
+            if api is not None and isinstance(api.get('content'), str) and is_continue_word(api['content']):
+                try:
+                    _cp = self._runner.session_store.get_resume_checkpoint(ctx.session_key)
+                except Exception:
+                    _cp = None
+                _prelude = build_resume_prelude(_cp) if _cp else None
+                if _prelude is not None and _accepts_keyword(agent.run_conversation, "prelude"):
+                    kwargs["prelude"] = _prelude
+                    _resumed_s3 = True
             from agent.notification_presentation import notification_turn
             from gateway.session_results import execution_result
             captured = execution_result.get()
@@ -1200,15 +1227,41 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     result = agent.run_conversation(api_message, **kwargs)
                 finally:
                     agent._silence_marker_needs_reply = False
+            # S3 Continue=Resume — WRITE side: persist the agent's stamped interrupt checkpoint only
+            # for API admissions (api is not None), and never during a resumed turn (a re-generated
+            # pending set would only be re-stamped and never cleared).
+            _maybe_s3 = getattr(agent, "_s3_pending_resume_checkpoint", None)
+            if _maybe_s3 and not _resumed_s3 and api is not None:
+                from gateway.session_authority import _persist_resume_checkpoint_on_interrupt
+                _persist_resume_checkpoint_on_interrupt(self._runner.session_store, agent, ctx.session_key)
+            # A consumed resume clears its checkpoint and honestly reports the resumed turn.
+            if _resumed_s3:
+                try:
+                    self._runner.session_store.clear_resume_checkpoint(ctx.session_key)
+                except Exception:
+                    pass
+                if isinstance(result, dict):
+                    result["resumed_from_checkpoint"] = True
             if captured is not None:
                 incoming = max(0, (getattr(agent, 'session_prompt_tokens', 0) or 0) - before[0])
                 outgoing = max(0, (getattr(agent, 'session_completion_tokens', 0) or 0) - before[1])
+                # Current occupancy comes from the ONE authoritative helper (compressor
+                # last_prompt_tokens, clamped; {} when unknown) so the gauge never reads the
+                # cumulative billing sum (session_prompt_tokens) or a fabricated 0. context_used
+                # is omitted (None) when unknown -> _persist_context_usage omits rather than
+                # writing used=0. context_window rides the max so the persist clamp has the window.
+                from agent.context_breakdown import get_authoritative_occupancy
+                _occ = get_authoritative_occupancy(agent) or {}
                 captured['usage'] = {'input_tokens': incoming, 'output_tokens': outgoing,
-                                     'total_tokens': incoming + outgoing}
+                                     'total_tokens': incoming + outgoing,
+                                     'context_used': _occ.get('context_used'),
+                                     'context_window': _occ.get('context_max') or 0}
                 _settle_api_runtime_lock(agent, result, captured)
             return result
         finally:
             unregister_gateway_notify(session_key)
+            if approval_key != session_key:
+                unregister_gateway_notify(approval_key)
             # Cancel pending clarify entries so blocked agent threads don't hang past the end of the
             # run (interrupt, completion, gateway shutdown). Idempotent.
             with suppress(Exception):

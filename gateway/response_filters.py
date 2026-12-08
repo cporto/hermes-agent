@@ -308,6 +308,14 @@ def display_kind_for_event(event: Any) -> str | None:
     if kind := admission_display(event).get("kind"):
         # A canonical admission committed hidden (Desktop widget intent): never a user bubble.
         return kind
+    if getattr(event, "_api_server_chat_turn", False):
+        # A gateway self-post (internal=True) that named the internal-notification kind survives as a
+        # notice; a real client chat turn (no such trusted marker) is a normal user bubble -> NULL.
+        md = getattr(event, "metadata", None) or {}
+        if getattr(event, "internal", False) and md.get("display_kind") == INTERNAL_NOTIFICATION_DISPLAY_KIND:
+            return INTERNAL_NOTIFICATION_DISPLAY_KIND
+        # internal=True here is the trust marker, not machinery display: persist NULL (normal user bubble).
+        return None
     if getattr(event, "internal", False) and _producer_card(event):
         return event.metadata["display_kind"]
     if getattr(event, "internal", False) or getattr(event, "_heartbeat_session_id", None):
@@ -329,7 +337,10 @@ def display_metadata_for_event(event: Any) -> dict:
     ``title_preview`` (titler-only) a canonical admission committed for this exact event."""
     from gateway.session_display import admission_display
     preview = admission_display(event).get("title_preview")
-    return {**_producer_card(event), **({"title_preview": preview} if preview else {})}
+    _cmid = (getattr(event, "metadata", None) or {}).get("client_message_id")
+    return {**_producer_card(event),
+            **({"title_preview": preview} if preview else {}),
+            **({"client_message_id": _cmid} if _cmid else {})}
 
 
 def persisted_user_metadata_for_event(event: Any) -> dict:

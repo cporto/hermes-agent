@@ -404,3 +404,26 @@ async def test_canonical_sse_projects_the_turn_reasoning(api, owner, path, body,
         text = await response.text()
     assert response.status == 200, text
     assert marker in text and 'THINKING' in text, text
+
+
+@pytest.mark.asyncio
+async def test_delegation_subagent_frame_reaches_session_stream(api, owner):
+    """FIX-B regression: a delegation ``subagent.start`` event fired through the api-only
+    observer seam must be coalesced onto the session stream as a ``tool.progress`` frame with
+    tool_name '_delegation' — so a turn blocked on subagents shows 'working' instead of silence.
+    """
+    from gateway.session_api_turn import publish_api_tool_progress
+
+    def produce(turn):
+        authority, session_id, generation = turn._approval_owner
+        publish_api_tool_progress(authority, session_id, generation, 'subagent.start',
+                                  'deleg_task_1', None, None)
+
+    frames = await _session_stream_tool_frames(api, owner, produce)
+
+    delegation_frames = [
+        (name, data) for name, data in frames
+        if name == 'tool.progress' and data.get('tool_name') == '_delegation'
+    ]
+    assert delegation_frames, f"expected a coalesced _delegation tool.progress frame, got {frames}"
+    assert delegation_frames[0][1]['delta'] is not None

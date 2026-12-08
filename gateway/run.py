@@ -380,6 +380,12 @@ _GATEWAY_AUTH_ERROR_RE = re.compile(
 _GATEWAY_RATE_LIMIT_RE = re.compile(
     r"(rate\s+limit|rate-limited|\b429\b|quota|usage\s+limit)", re.IGNORECASE)
 
+_GATEWAY_BILLING_ERROR_RE = re.compile(
+    r"(\b402\b|payment\s+required|insufficient[_\s]*(?:funds|credits|balance|quota)"
+    r"|out\s+of\s+(?:credits|quota)|credits?\s+(?:exhausted|depleted|used\s+up)"
+    r"|balance\s+(?:exhausted|insufficient|too\s+low))",
+    re.IGNORECASE)
+
 # Connection-failure markers: the first 8 also anchor the provider-failure envelope shape below.
 _CONNECTION_ERROR_MARKERS = (
     r"(?:\w+\.)?(?:api\s*)?connection\s*(?:error|timeout)", r"(?:\w+\.)?connect\s*(?:error|timeout)",
@@ -600,7 +606,10 @@ def _format_exec_approval_fallback(
         + t("gateway.exec_approval.text_choice_last", choice=choices[-1])
         + format_approval_deadline_line(approval_timeout_seconds()))
 
-# Ordered: rate-limit beats auth beats policy beats connection; first match wins. Rate-limit goes
+# Ordered: billing beats rate-limit beats auth beats policy beats connection; first match wins.
+# Billing goes ahead of rate-limit because _GATEWAY_RATE_LIMIT_RE matches the bare word "quota",
+# so an "insufficient_quota" (credits/billing exhausted) envelope would otherwise be answered as
+# a rate-limit, sending the user to /retry for a problem /retry cannot fix. Rate-limit then goes
 # first because a quota/429 envelope often also carries an auth-shaped preamble ("Provider
 # authentication failed: ... quota exhausted (429) ... Credentials are still valid") and re-auth can
 # never fix a quota, so text with both signals must fail safe toward the quota reply (#89401). Copy
@@ -614,6 +623,7 @@ def _format_exec_approval_fallback(
 # ``(pattern, catalog key)`` — the reply text is resolved with ``t()`` at reply time so the active
 # ``display.language`` applies; ``gateway.errors.*`` in ``locales/en.yaml`` holds the wording.
 _PROVIDER_ERROR_REPLIES = (
+    (_GATEWAY_BILLING_ERROR_RE, "gateway.errors.hint_quota"),
     (_GATEWAY_RATE_LIMIT_RE, "gateway.errors.rate_limited"),
     (_GATEWAY_AUTH_ERROR_RE, "gateway.errors.auth_failed"),
     (_GATEWAY_PROVIDER_POLICY_RE, "gateway.errors.bad_request"),
@@ -3742,7 +3752,8 @@ class GatewayRunner(
         _async_delivery = getattr(_adapter, "supports_async_delivery", True)
         # #98619: an admitted API turn carries its session-id provenance; other platforms leave it unset.
         from gateway.session_api_turn import api_session_vars
-        _history_delivery = api_session_vars().get("session_history_delivery")
+        _api_vars = api_session_vars()
+        _history_delivery = _api_vars.get("session_history_delivery")
         return set_session_vars(
             platform=source.platform.value,
             chat_id=source.chat_id,
@@ -3761,7 +3772,8 @@ class GatewayRunner(
             session_id=context.session_id or "",
             message_id=str(source.message_id) if source.message_id else "",
             profile=getattr(source, "profile", "") or "",
-            async_delivery=_async_delivery, cron_session="", session_history_delivery=_history_delivery)
+            async_delivery=_async_delivery, cron_session="", session_history_delivery=_history_delivery,
+            surface=str(_api_vars.get("surface") or ""))
 
     def _clear_session_env(self, tokens: list) -> None:
         """Restore session context variables to their pre-handler values."""
@@ -4424,13 +4436,28 @@ def _replace_target_belongs_to_other_profile(existing_pid: int) -> bool:
         from gateway.host_attach import host_gateway, profile_name_for_home
 
         owner = host_gateway()
-        if owner is not None and owner.pid == existing_pid and owner.serves(
-                profile_name_for_home(get_hermes_home())):
-            logger.warning(
-                "--replace target PID %s is the host gateway serving %d profile(s) (%s); "
-                "replacing it restarts the host process for all of them.",
-                existing_pid, len(owner.profiles), ", ".join(owner.profiles) or "unknown")
-            return False
+        if owner is not None and owner.pid == existing_pid:
+            from gateway.status import _same_hermes_home
+            # Allow takeover when the host gateway is THIS home's owner. host_gateway() is
+            # non-None only when record_names_live_owner proved the owner's incarnation, so a
+            # liveness-proven incumbent is our host multiplexer even when its served set is
+            # UNKNOWN (served_known=False: identify never answered / a frozen loop). Falling to
+            # the pid-record proof for a silent owner was the dead-end that re-wedged the host.
+            same_home = owner.served_known and owner.serves(
+                profile_name_for_home(get_hermes_home()))
+            if not same_home:
+                try:
+                    same_home = bool(_same_hermes_home(owner.home, get_hermes_home()))
+                except Exception:
+                    same_home = profile_name_for_home(owner.home) == profile_name_for_home(
+                        get_hermes_home())
+            if same_home:
+                logger.warning(
+                    "--replace target PID %s is the host gateway (served_known=%s) serving "
+                    "%d profile(s) (%s); replacing it restarts the host process for all of them.",
+                    existing_pid, owner.served_known, len(owner.profiles),
+                    ", ".join(owner.profiles) or "unknown")
+                return False
     except Exception:
         logger.debug("host served-set ownership probe failed for PID %s", existing_pid, exc_info=True)
     # On Windows there is no systemd/launchd service query at all (_get_service_pids() returns an empty

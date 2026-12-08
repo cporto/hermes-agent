@@ -65,6 +65,8 @@ def run_admission(adapter, run_id):
 
 
 def run_projection(adapter, run_id):
+    from gateway.platforms.api_server import _resolve_media_to_data_urls
+
     owned = run_admission(adapter, run_id)
     if owned is None:
         return None
@@ -95,7 +97,7 @@ def run_projection(adapter, run_id):
             status = 'waiting_for_approval'  # the documented run state main's run store reports
     return {**progress, 'pending_controls': pending, 'run_id': run_id, 'status': status, 'session_id': row['target_session_id'],
             'admission_id': row['admission_id'], 'execution_generation': row['generation'],
-            'output': result.get('final_response', ''), 'usage': saved.get('usage', {}) if saved else {}}
+            'output': _resolve_media_to_data_urls(result.get('final_response', '')), 'usage': saved.get('usage', {}) if saved else {}}
 
 
 async def send_clarify(adapter, *, chat_id, **kwargs):
@@ -134,6 +136,25 @@ async def respond_run(adapter, run_id, body, *, kind):
         return await authority.respond(actor, ref, generation, prompt_id, {field: body[field]}, kind=kind)
     finally:
         await authority.detach(actor, snapshot.subscription_id)
+
+
+async def stop_session(adapter, authority, ref):
+    """S1 natural-language stop: cancel the session's ACTIVE run (``authority.interrupt``) or, when
+    the session is not running, its queued admissions (``authority.cancel_queued``) — the same two
+    primitives the physical Stop button uses (``stop_run``), never a second cancel mechanism.
+    ``ref`` is a live-session ``SessionRef`` on *authority*. Best-effort: a no-op (no run, nothing
+    queued) and never raises into the NL caller, which always settles the stop admission as
+    cancelled (fail safe to "stopped")."""
+    import uuid
+    actor = SessionActor('api', authority.profile_id,
+                         frozenset({'session:submit', 'session:control'}), 'api-stop:' + uuid.uuid4().hex)
+    handle = authority._handle(ref)
+    if handle.execution_state == 'running':
+        await authority.interrupt(actor, ref, handle.execution_generation)
+    from gateway.platforms.api_server_store import authority_store
+    for row in authority_store(authority).admissions.list(session_id=ref.session_id, pending_only=True):
+        if row.status == 'queued':
+            await authority.cancel_queued(actor, ref, row.admission_id)
 
 
 async def stop_run(adapter, run_id):

@@ -2033,10 +2033,7 @@ body.guest-pointer-lock :is(webview, iframe) {
   overflow: hidden;
 }
 
-.sticky-human-clamp[data-clamped='true'] {
-  -webkit-mask-image: linear-gradient(to bottom, #000 55%, transparent);
-  mask-image: linear-gradient(to bottom, #000 55%, transparent);
-}
+
 
 /* Compact (breakpoints.ts: max-width 639.98px): clamp sticky prompts to one line
    so a wrapped prompt leaves room for the live reply below it. One line has no

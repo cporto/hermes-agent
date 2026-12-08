@@ -61,12 +61,17 @@ def check_api_turn(authority, ref, payload):
         # 'browser_control' is accepted and ignored: admissions persisted while the removed
         # browser-extension control existed may carry it and must still recover.
         if (set(data) - {'history', 'settings', 'turn_author', 'media', 'run_owner_scope', 'browser_control',
-                         'relay_metadata', 'resume_unanswered'}
+                         'relay_metadata', 'resume_unanswered', 'approval_session_key', 'display_kind', 'surface',
+                         'client_message_id'}
                 or data.get('resume_unanswered', True) is not True
+                or ('approval_session_key' in data and not isinstance(data['approval_session_key'], str))
                 or not {'history', 'settings'} <= set(data)
                 or not isinstance(data.get('relay_metadata', {}), dict)
                 or (data['history'] is not None and not isinstance(data['history'], list))
-                or ('run_owner_scope' in data and not _valid_owner_scope(data['run_owner_scope']))):
+                or ('run_owner_scope' in data and not _valid_owner_scope(data['run_owner_scope']))
+                or ('browser_control' in data and not _valid_browser_control(data['browser_control']))
+                or ('client_message_id' in data and not _valid_client_message_id(data['client_message_id']))
+                or ('surface' in data and not _valid_surface(data['surface']))):
             raise AuthorityRefusal('invalid_params')
         if set(data['settings']) - set(_SETTING_KEYS):
             raise AuthorityRefusal('invalid_params')
@@ -79,13 +84,56 @@ def _valid_owner_scope(value):
     return isinstance(value, str) and _OWNER_SCOPE_RE.fullmatch(value) is not None
 
 
+_CLIENT_MESSAGE_ID_RE = re.compile(r'[A-Za-z0-9_-]{1,64}')
+
+
+def _valid_client_message_id(value):
+    """A safe client idempotency token or None (defense-in-depth; the door also validates)."""
+    return isinstance(value, str) and _CLIENT_MESSAGE_ID_RE.fullmatch(value) is not None
+
+
+def _valid_browser_control(value):
+    return (isinstance(value, dict) and set(value) == {'principal', 'transport_family'}
+            and isinstance(value['principal'], str) and value['principal'].startswith('principal:')
+            and value['transport_family'] in ('local-api', 'remote-api'))
+
+
+def _request_browser_control():
+    """Browser control was removed upstream; nothing is bound (a persisted 'browser_control' is accepted and ignored)."""
+    return None
+
+
+_SURFACE_RE = __import__('re').compile(r'^[a-z0-9|_-]{0,64}$')
+
+
+def _valid_surface(value):
+    """A surface string must be a strict allow-list token (never prose / spaces / newlines):
+    it lands in the client-controlled region of the system prompt, so anything else is
+    rejected outright. Redundant with the header-seam sanitize (defense-in-depth)."""
+    return isinstance(value, str) and _SURFACE_RE.fullmatch(value) is not None
+
+
+def _request_surface():
+    """The authenticated request's client surface (Mercury's X-Hermes-Surface header),
+    as the middleware derived + sanitized it; never client JSON."""
+    from gateway.platforms.api_server import _api_request_surface
+    value = _api_request_surface.get()
+    return value if _valid_surface(value) else None
+
+
+def _rebind_browser_control(adapter, data):
+    """Browser control was removed upstream: never rebind a persisted principal."""
+    return None
+
+
 def api_session_vars():
     """Session-context fields an executing API admission binds beyond the shared source:
     #98619 history-delivery provenance. ``{}`` when no API admission is executing."""
     current = api_execution.get()
     if current is None:
         return {}
-    return {'session_history_delivery': current['settings'].get('session_history_delivery') or ''}
+    return {'session_history_delivery': current['settings'].get('session_history_delivery') or '',
+            'surface': current.get('surface') or ''}
 
 
 def check_api_settings(adapter, settings):
@@ -135,7 +183,42 @@ async def admit_api_turn_async(adapter, steps=None, **kwargs):
     write off the owner loop, in admission order."""
     from gateway.session_authorities import require_active_authority
     authority = require_active_authority(adapter.gateway_runner)
-    return await run_steps_off_loop(authority, steps or admit_api_steps(adapter, **kwargs), orphaned=schedule_orphan)
+    admitted = await run_steps_off_loop(authority, steps or admit_api_steps(adapter, **kwargs), orphaned=schedule_orphan)
+    await _settle_stop_word(adapter, authority, admitted, kwargs)
+    return admitted
+
+
+async def _settle_stop_word(adapter, authority, admitted, kwargs):
+    """S1 runtime kill-switch: a natural-language stop word, classified by ``agent.stopwords``, is
+    enforced as a REAL runtime Cancel BEFORE the message is forwarded to the model. It interrupts
+    the session's active run / cancels its queued admissions (reusing ``stop_session`` ->
+    ``authority.interrupt``/``cancel_queued`` — never a second cancel mechanism) and settles its
+    own admission as cancelled so the stop word is never sent to the model. With no active run
+    there is nothing to abort, so no external cancel is dispatched; the stop word is still settled
+    here (never forwarded). Any control-plane failure fails safe to cancelled (stopped), never
+    keeps running."""
+    from agent.stopwords import is_stop_word
+    user_message = kwargs.get('user_message')
+    if not (isinstance(user_message, str) and is_stop_word(user_message)):
+        return
+    authority_, ref, row = admitted
+    # Cancel the session's in-flight or queued work through the shared control-plane helper (the
+    # same primitives the physical Stop button reuses). Best-effort, forever safe.
+    from gateway.platforms.api_server_authority_runs import stop_session
+    try:
+        await stop_session(adapter, authority_, ref)
+    except Exception:
+        pass  # fail-safe: the stop admission is still settled as cancelled below
+    # Settle THIS admission as cancelled so the stop word is never forwarded to the model.
+    import uuid
+    from gateway.session_contract import Principal
+    actor = Principal('api', authority_.profile_id,
+                      frozenset({'session:submit', 'session:control'}), 'api-stop:' + uuid.uuid4().hex)
+    try:
+        await authority_.cancel_queued(actor, ref, row['admission_id'])
+    except Exception:
+        pass  # already settled/claimed: the store still reports it as cancelled
+
 
 
 def schedule_orphan(admitted):
@@ -168,8 +251,15 @@ def admit_api_steps(adapter, **kwargs):
         if configured != route:
             raise AuthorityRefusal('permission_denied')
         settings['route'] = {k: v for k, v in route.items() if k != 'api_key'}
-    payload = json.loads(canonical_json({'text': kwargs['user_message'], 'api_turn_v1': {
-        'history': None if kwargs.get('history_from_session') else kwargs['conversation_history'], 'settings': settings}}))
+    _turn_v1 = {
+        'history': None if kwargs.get('history_from_session') else kwargs['conversation_history'],
+        'settings': settings,
+    }
+    _approval_key = kwargs.get('approval_session_key')
+    if _approval_key:
+        # Turn-unique run_id for the native producer to bind; only when a turn carries one.
+        _turn_v1['approval_session_key'] = _approval_key
+    payload = json.loads(canonical_json({'text': kwargs['user_message'], 'api_turn_v1': _turn_v1}))
     run_owner_scope = kwargs.get('run_owner_scope')
     if run_owner_scope is not None:
         if not _valid_owner_scope(run_owner_scope):
@@ -177,6 +267,17 @@ def admit_api_steps(adapter, **kwargs):
         # This opaque namespace is persisted in the same row/transaction as
         # admission. It is never a bearer credential or execution input.
         payload['api_turn_v1']['run_owner_scope'] = run_owner_scope
+    browser_control = _request_browser_control()
+    if browser_control is not None:
+        # Server-derived like the owner scope: the admission keeps the identity the legacy
+        # path bound for its executor, so execution and recovery can rebind it.
+        payload['api_turn_v1']['browser_control'] = browser_control
+    surface = _request_surface()
+    if surface is not None:
+        # Client surface (Mercury's X-Hermes-Surface), sanitized at the header seam and
+        # re-validated here (defense-in-depth). Carried in the admission like browser_control
+        # so the executing/recovered turn can bind it into the session context.
+        payload['api_turn_v1']['surface'] = surface
     # Refuse a foreign-surface target before committing any media for it (a refused
     # admission otherwise retains its image bytes under native-inputs/ forever).
     existing = store.sessions.get(sid)
@@ -196,6 +297,18 @@ def admit_api_steps(adapter, **kwargs):
         # The request's Relay metadata rides the admission to the turn it describes (main passed it
         # to ``run_conversation``); it is client JSON, so it is part of the exact-retry identity.
         payload['api_turn_v1']['relay_metadata'] = kwargs['relay_metadata']
+    _cmid = kwargs.get('client_message_id')
+    if _cmid:
+        # Client idempotency key (validated at the door). Rides the admission to the durable
+        # user row's display_metadata so the client matches its optimistic turn by EXACT id.
+        payload['api_turn_v1']['client_message_id'] = _cmid
+
+    _display_kind = kwargs.get('notification_display_kind')
+    if _display_kind == 'internal_notification':
+        # The gateway's own wake self-post (background completion / terminal watch) persists its
+        # user row as a machinery notice, not a user bubble. Trusted: only the private-bound
+        # gateway self-post may send hermes_display_kind; ordinary clients cannot author it.
+        payload['api_turn_v1']['display_kind'] = _display_kind
     request_id = kwargs.get('request_id') or kwargs.get('active_run_id') or uuid.uuid4().hex
     if not isinstance(kwargs['user_message'], list):
         return (yield from _admit_api_payload(authority, adapter, sid, request_id, payload, settings, declared_key, kwargs))
@@ -335,15 +448,130 @@ def recover_authority_api_turns(adapter, authority):
         _collect_unheld_api_images_off_loop(store, authority)
 
 
-async def run_api_turn(adapter, *, approval_notify_callback=None, approval_session_key=None, **kwargs):
-    admitted = await admit_api_turn_async(adapter, **kwargs)
-    if approval_notify_callback is None or not approval_session_key:
-        return await observe_api_turn(admitted, **kwargs)
+async def _persist_context_usage(adapter, admitted, usage):
+    """Persist this session's last-known CURRENT context snapshot (used = the producer's current
+    occupancy figure, window = the model's context length) so a client can render a used/window
+    gauge on session load without a live turn. The producer derives occupancy from the compressor
+    (last_prompt_tokens, clamped) -- never the cumulative billing sum -- and a value over the
+    window is clamped here so the gauge never reads >100%. Best-effort: a metadata write must
+    never break a turn, so every failure is swallowed."""
+    import logging
+    import time
+    try:
+        _authority, ref, _row = admitted
+        session_id = getattr(ref, 'session_id', None)
+        if not session_id or not isinstance(usage, dict):
+            return
+        used = usage.get('context_used')
+        if not used:
+            # The caller's usage dict can omit context_used (the producer returns {} when it
+            # has no recorded occupancy). Re-derive from the LIVE authoritative agent so the
+            # ring still persists last-known occupancy instead of staying NULL — the live
+            # gauge already does this via get_authoritative_occupancy (context_breakdown.py),
+            # which is why the ring pops to life during a turn and reverts on reload.
+            try:
+                _auth, _ref, _r = admitted
+                _live = _auth.agent(_ref) if (_auth is not None and _ref is not None) else None
+                if _live is not None:
+                    from agent.context_breakdown import get_authoritative_occupancy
+                    _fields = get_authoritative_occupancy(_live)
+                    _used = _fields.get('context_used')
+                    if _used:
+                        usage = dict(usage)  # don't mutate the caller's dict
+                        usage['context_used'] = _used
+                        usage['context_window'] = _fields.get('context_max')
+                        usage['context_source'] = _fields.get('context_source') or 'provider_usage'
+                        used = _used
+            except Exception:
+                used = None  # re-derive is best-effort; never break the turn
+        if not used:
+            return
+        used = max(0, int(used))
+        window = int(usage.get('context_window') or 0)
+        model = usage.get('model') or ''
+        store = adapter._store_beside(await adapter._ensure_store_async())
+        if store is None:
+            return
+        if not model:
+            _rec = await asyncio.to_thread(store.sessions.get, session_id)
+            model = (getattr(_rec, 'model', None) or '') if _rec is not None else ''
+        if window <= 0 and model:
+            from agent.model_metadata import get_model_context_length_async
+            window = int(await get_model_context_length_async(model) or 0)
+        if window <= 0:
+            return
+        # Current occupancy must never read over the model window (>100% gauge): clamp. The
+        # produced value is already the compressor's last_prompt_tokens (never the cumulative
+        # billing sum), where a running += would read false >100% on long sessions.
+        used = min(used, window)
+        # Persist the compressor threshold too so the client's 'Compacts at' survives a
+        # reload (the live-runtime path already sends it at api_server.py:5576; storing it
+        # here is what lets the on-load context_usage payload surface it). Best-effort:
+        # absent compressor -> omit the key; the client shows the live value or 'n/a'.
+        threshold = 0
+        try:
+            if _live is not None:
+                _cc = getattr(_live, "context_compressor", None)
+                threshold = int(getattr(_cc, "threshold_tokens", 0) or 0)
+        except Exception:
+            threshold = 0
+        _payload = {'used': used, 'window': window, 'model': model, 'updated_at': time.time()}
+        if threshold > 0:
+            _payload['threshold'] = threshold
+        await asyncio.to_thread(store.sessions.update_context_usage, session_id, _payload)
+    except Exception:
+        logging.getLogger(__name__).debug('context_usage persist skipped', exc_info=True)
+
+
+async def _persist_turn_usage(adapter, admitted, usage):
+    """Persist the settled assistant reply's token usage onto its message row so a client
+    can show a per-message token badge on history load (no live turn needed). Best-effort:
+    a metadata write must never break a turn, so every failure is swallowed."""
+    import logging
+    try:
+        _authority, ref, _row = admitted
+        session_id = getattr(ref, 'session_id', None)
+        if not session_id or not isinstance(usage, dict):
+            return
+        in_tok = usage.get('input_tokens')
+        out_tok = usage.get('output_tokens')
+        tot = usage.get('total_tokens')
+        if tot is None and (in_tok is not None or out_tok is not None):
+            tot = int(in_tok or 0) + int(out_tok or 0)
+        if tot is None:
+            return
+        db = adapter._ensure_session_db()
+        if db is None:
+            return
+        db.update_latest_assistant_usage(
+            session_id, int(in_tok or 0), int(out_tok or 0), int(tot))
+    except Exception:
+        logging.getLogger(__name__).debug('turn usage persist skipped', exc_info=True)
+
+
+async def run_api_turn(adapter, *, approval_notify_callback=None, approval_session_key=None,
+                       clarify_notify_callback=None, **kwargs):
+    admitted = await admit_api_turn_async(
+        adapter,
+        # Thread the turn-unique run_id (approval_session_key) into the admission payload so the
+        # native/TurnRunner producer parks gateway approvals under run_id, resolved FIFO by the
+        # run-scoped leg. The resolver alias below keeps /v1/runs/{id}/approval working unchanged.
+        approval_session_key=(approval_session_key if (approval_notify_callback is not None and approval_session_key) else None),
+        **kwargs)
+    has_approval = approval_notify_callback is not None and approval_session_key
+    if not has_approval and clarify_notify_callback is None:
+        result, usage = await observe_api_turn(admitted, **kwargs)
+        await _persist_context_usage(adapter, admitted, usage)
+        await _persist_turn_usage(adapter, admitted, usage)
+        return result, usage
     # A streaming surface advertises its own run id (``chatcmpl-*`` / ``run_*``): bind it to this
     # exact admission so ``/v1/runs/{id}/approval`` answers the shared, generation-fenced prompt,
     # and hand that prompt to the stream's notifier in the event shape it already emits.
     aliases = adapter._run_admission_aliases
-    aliases[approval_session_key] = admitted[2]['admission_id']
+    bound = False
+    if has_approval:
+        aliases[approval_session_key] = admitted[2]['admission_id']
+        bound = True
 
     def sink(event_type, prompt):
         if event_type == 'approval.request':
@@ -352,12 +580,23 @@ async def run_api_turn(adapter, *, approval_notify_callback=None, approval_sessi
                 **{k: v for k, v in prompt.items() if k not in ('kind', 'prompt_id', 'choices')},
                 'request_id': prompt['prompt_id'], 'allow_session': 'session' in choices,
                 'allow_permanent': 'always' in choices})
+        elif event_type == 'clarify.request' and clarify_notify_callback is not None:
+            # Forward the shared (session_authority) clarify.request onto the run's own
+            # stream notifier; expose the pending control's id as ``clarify_id``, the wire
+            # key the api_server client POSTs back to resolve it. Keep question/choices/
+            # multi_select so the ClarifyCard renders.
+            clarify_notify_callback({
+                **{k: v for k, v in prompt.items() if k not in ('kind', 'prompt_id')},
+                'clarify_id': prompt['prompt_id']})
     try:
         with observe_api_controls(admitted, sink):
-            return await observe_api_turn(admitted, **kwargs)
+            result, usage = await observe_api_turn(admitted, **kwargs)
     finally:
-        if aliases.get(approval_session_key) == admitted[2]['admission_id']:
+        if bound and aliases.get(approval_session_key) == admitted[2]['admission_id']:
             aliases.pop(approval_session_key)
+    await _persist_context_usage(adapter, admitted, usage)
+    await _persist_turn_usage(adapter, admitted, usage)
+    return result, usage
 
 
 async def observe_api_turn(admitted, **kwargs):
@@ -490,7 +729,12 @@ def prepare_api_execution(authority, ref, payload):
     return {'adapter': adapter, 'settings': settings, 'history': data['history'] if data else None,
             'content': content, 'turn_author': data.get('turn_author') if data else None,
             'relay_metadata': data.get('relay_metadata') if data else None,
-            'resume_unanswered': bool(data and data.get('resume_unanswered'))}
+            'client_message_id': data.get('client_message_id') if data else None,
+            'resume_unanswered': bool(data and data.get('resume_unanswered')),
+            'browser_control': _rebind_browser_control(adapter, data),
+            'approval_session_key': data.get('approval_session_key') if data else None,
+            'surface': (data.get('surface') if data and _valid_surface(data.get('surface')) else None),
+}
 
 
 def _api_observers(authority, session_id):
@@ -544,7 +788,8 @@ def wire_api_observers(agent, owner, want_interim):
     progress = agent.tool_progress_callback
 
     def tool_progress_callback(event_type, *args, **kwargs):
-        if event_type in ('tool.started', 'tool.completed'):
+        if event_type in ('tool.started', 'tool.completed',
+                          'subagent.start', 'subagent.complete', 'subagent.progress'):
             publish_api_tool_progress(authority, session_id, generation, event_type, *args, **kwargs)
         if progress is not None:
             return progress(event_type, *args, **kwargs)

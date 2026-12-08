@@ -881,9 +881,30 @@ def finalize_turn(
     # A /steer landing after the final assistant turn has no tool batch to drain into;
     # hand it back so it becomes the next user turn instead of being lost. A gateway transfer
     # (ticketed) stays buffered: the claim's settlement returns it to its own queue place.
+    _leftover_uid = getattr(agent, "_pending_steer_uid", None)
     _leftover_steer = (getattr(agent, "_drain_leftover_steer", None) or agent._drain_pending_steer)()
     if _leftover_steer:
         result["pending_steer"] = _leftover_steer
+        # Durable persistence: write the steer as a display_kind=steer user row so it
+        # survives even if no live client replays `pending_steer` (e.g. the SSE client
+        # disconnected and never returns to replay — the case where Carlos's nudge was
+        # previously lost entirely). SKIP when the accept-time persist (api_server_runs
+        # _handle_steer_run) already wrote it durably — that path is the primary guard
+        # and runs on interrupt; this finalizer persist is the fallback for when accept-
+        # time couldn't (tail was user, or no session db). Either way the transcript has
+        # EXACTLY one steer row. Appending role=user after the shaped assistant tail
+        # keeps alternation legal. Best-effort — never mask the turn result.
+        if not getattr(agent, "_steer_durably_persisted", False):
+            try:
+                from agent.prompt_builder import steer_user_row
+                _row = steer_user_row(_leftover_steer)
+                if _leftover_uid:
+                    _row["message_uid"] = _leftover_uid
+                messages.append(_row)
+                agent._persist_session(messages, conversation_history)
+            except Exception:
+                logger.exception("[finalize] failed to persist leftover steer durably")
+        agent._steer_durably_persisted = False
     agent._response_was_previewed = False
     agent._reused_response_text = None
     if interrupted and agent._interrupt_message:

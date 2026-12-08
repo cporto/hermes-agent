@@ -348,6 +348,13 @@ def _append_skipped_tool_results(
     ``hook_error_type`` also emits the terminal ``post_tool_call`` (status=cancelled) per
     call with ``hook_id`` overriding the hook's id; ``flush_stage`` flushes after each
     append and returns False on the first failed flush when ``stop_on_flush_failure``."""
+    # S3 Continue=Resume: this is the shared interrupt funnel across executor paths (sequential
+    # reaches it via _skip_remaining_sequential AFTER stamping; concurrent/segmented call it
+    # directly). If the agent has not yet stamped a resume checkpoint, capture these skipped
+    # (un-executed, pending) calls so a later "continue" re-runs the SAME tools instead of a plain
+    # redo. Best-effort: never throw into the interrupt/cancel path.
+    if not getattr(agent, "_s3_pending_resume_checkpoint", None):
+        _stamp_resume_checkpoint(agent, list(tool_calls), round_start=1)
     for tc in tool_calls:
         name = _tc_name(tc)
         result = content.replace("{name}", name)
@@ -1567,6 +1574,11 @@ def _unfinished_tool_result(agent, ref: _ToolCallRef, *, timed_out: bool, timeou
 def _append_batch_results(agent, messages: list, effective_task_id: str, batch: _ConcurrentBatch, budget: BudgetConfig) -> bool:
     """Append every slot's result in original call order; returns False at the first
     failed flush (the caller must stop the batch)."""
+    # Resume stamp candidates: slots that never started because a stop landed mid-batch
+    # (no result, not timed out). The sequential path already stamps these; the concurrent
+    # path needs the same one-shot continue=resume checkpoint so "continue" re-runs them.
+    pending_interrupt_calls = []
+    pending_interrupt_start = None
     for i, pc in enumerate(batch.parsed_calls):
         r = batch.results[i]
         # A worker may finish between the deadline snapshot and this loop;
@@ -1576,6 +1588,10 @@ def _append_batch_results(agent, messages: list, effective_task_id: str, batch: 
             function_result, tool_duration, effect_disposition = _unfinished_tool_result(
                 agent, ref, timed_out=i in batch.timed_out_indices, timeout_s=batch.timeout_s,
             )
+            if i not in batch.timed_out_indices and agent._interrupt_requested:
+                if pending_interrupt_start is None:
+                    pending_interrupt_start = i + 1
+                pending_interrupt_calls.append(pc.tool_call)
         else:
             ref, function_result, tool_duration, is_error, blocked = r.ref, r.result, r.duration, r.is_error, r.blocked
             effect_disposition = "none" if blocked else None
@@ -1598,6 +1614,8 @@ def _append_batch_results(agent, messages: list, effective_task_id: str, batch: 
             _print_tool_completed(agent, i + 1, tool_duration, _multimodal_text_summary(display_function_result))
 
         _emit_tool_complete_and_risk(agent, ref, display_function_result, risk_metadata, blocked)
+    if pending_interrupt_calls and not getattr(agent, "_s3_pending_resume_checkpoint", None):
+        _stamp_resume_checkpoint(agent, pending_interrupt_calls, round_start=pending_interrupt_start)
     return True
 
 
@@ -1783,6 +1801,49 @@ def _skip_remaining_sequential(agent, messages: list, remaining, effective_task_
     return _append_skipped_tool_results(agent, messages, remaining, effective_task_id, **skip_kwargs)
 
 
+def _stamp_resume_checkpoint(agent, pending_calls, *, round_start: int) -> None:
+    """S3 Continue=Resume: record an interrupt-during-tool-round on the running agent (in-memory,
+    where the pending tool calls and their args are in scope) so the gateway's interrupt settle can
+    persist a durable, session-keyed checkpoint for a later "continue" to rehydrate (the
+    LangGraph-checkpointer analog). ``pending_calls`` are the tool calls that had NOT yet run when
+    the interrupt landed — the exact calls a resume must RE-RUN, not re-ask. Best-effort and
+    never throws into the turn loop: on any failure the resume simply degrades to a plain follow-up.
+    """
+    try:
+        if not pending_calls:
+            return
+        serialized = [
+            {"name": _tool_call_name(tc), "arguments": _tool_call_arguments(tc)}
+            for tc in pending_calls
+            if _tool_call_name(tc)
+        ]
+        if not serialized:
+            return
+        agent._s3_pending_resume_checkpoint = {
+            "kind": "tool_round",
+            "round_start": round_start,
+            "created_at": __import__("datetime").datetime.now().isoformat(timespec="seconds"),
+            "tool_calls": serialized,
+        }
+    except Exception:
+        # Best-effort resume marker: never break the interrupt/cancellation path.
+        return
+
+
+def _tool_call_name(tc) -> str:
+    fn = getattr(tc, "function", None)
+    if fn is not None:
+        return str(getattr(fn, "name", "") or "")
+    return str(getattr(tc, "name", "") or "")
+
+
+def _tool_call_arguments(tc) -> Any:
+    fn = getattr(tc, "function", None)
+    if fn is not None:
+        return getattr(fn, "arguments", None)
+    return getattr(tc, "arguments", None)
+
+
 def _append_invalid_arguments_result(agent, messages: list, ref: _ToolCallRef, parse_error: str) -> bool:
     """Emit + append the parse-error result for a call whose arguments were not a JSON object."""
     ref.emit_invalid_arguments(agent, parse_error)
@@ -1916,6 +1977,7 @@ def _execute_tool_calls_sequential(agent, assistant_message, messages: list, eff
             return
         # Check interrupt BEFORE each tool so a "stop" during the previous one skips the rest.
         if agent._interrupt_requested:
+            _stamp_resume_checkpoint(agent, tool_calls[i - 1:], round_start=i)
             if not _skip_remaining_sequential(
                 agent, messages, tool_calls[i - 1:], effective_task_id,
                 notice="tool call(s)",
@@ -1949,6 +2011,7 @@ def _execute_tool_calls_sequential(agent, assistant_message, messages: list, eff
             return
 
         if agent._interrupt_requested and i < len(tool_calls):
+            _stamp_resume_checkpoint(agent, tool_calls[i:], round_start=i + 1)
             if not _skip_remaining_sequential(
                 agent, messages, tool_calls[i:], effective_task_id,
                 notice="remaining tool call(s)",
