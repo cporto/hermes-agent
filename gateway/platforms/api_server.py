@@ -3292,7 +3292,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 # instead of guessing (see fusion H1-H4; the run leg resolving 0 on an active
                 # waiting_for_approval run proved the park key is not run_id).
                 try:
-                    from approval.gate as _approval
+                    import approval.gate as _approval
                     _qkeys = list(_approval._gateway_queues.keys())
                     _nkeys = list(_approval._gateway_notify_cbs.keys())
                     _qdetail = {
