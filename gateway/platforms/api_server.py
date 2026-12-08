@@ -3135,7 +3135,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         return web.json_response({"object": "hermes.session", "session": await self._session_response(fork)}, status=201)
 
     @_require_auth
-    async def _handle_rewind_session(self, request: "web.Request") -> "web.Response":
+    async def _handle_rewind_session(self, request: web.Request) -> web.Response:
         """POST /api/sessions/{session_id}/rewind — rewind-to-point for Edit.
 
         Truncates the session's ACTIVE transcript to just BEFORE the given user
@@ -3202,7 +3202,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             "target_text": target_text, "new_head_id": new_head_id})
 
     @_require_auth
-    async def _handle_session_approval(self, request: "web.Request") -> "web.Response":
+    async def _handle_session_approval(self, request: web.Request) -> web.Response:
         """POST /api/sessions/{session_id}/approval — resolve a pending interactive approval.
 
         Companion to the native session SSE's interactive-approval opt-in (Mercury's
@@ -3305,11 +3305,12 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 except Exception as exc2:
                     logger.warning("[api_server] session approval resolve 0 diag failed: %r", exc2)
         except Exception as exc:
+            logger.exception("[api_server] session approval resolve failed for %s", session_id)
             return _error_response(_redact_api_error_text(exc), 500, code="approval_resolve_failed")
         return web.json_response({"object": "approval", "session_id": session_id, "resolved": resolved})
 
     @_require_auth
-    async def _handle_session_clarify(self, request: "web.Request") -> "web.Response":
+    async def _handle_session_clarify(self, request: web.Request) -> web.Response:
         """POST /api/sessions/{session_id}/clarify - resolve a pending interactive clarify.
 
         Companion to the native session SSE's interactive-clarify opt-in (Mercury's
@@ -3344,7 +3345,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         return web.json_response({"object": "clarify", "session_id": session_id,
                                   "clarify_id": clarify_id, "resolved": True})
 
-    async def _prepare_session_chat(self, request: "web.Request") -> tuple:
+    async def _prepare_session_chat(self, request: web.Request) -> tuple:
         """Shared prelude for /api/sessions/{id}/chat[/stream]: header/body validation, then
         runtime selection — a Browser model lock (body ``require_model_lock`` or a confirmed
         persisted lock) wins; else the session-persisted model routes via model_routes when an
