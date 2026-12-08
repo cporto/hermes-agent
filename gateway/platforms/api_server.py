@@ -3250,7 +3250,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                     conversation_history=history, stream_delta_callback=_delta,
                     tool_progress_callback=_tool_progress, interim_assistant_callback=_commentary,
                     active_run_id=run_id, approval_notify_callback=approval_notify,
-                    approval_session_key=run_id, clarify_notify_callback=_clarify_notify,
+                    approval_session_key=run_id,
                     **_reasoning_kw,
                     **ctx["run_kwargs"])
                 await events.flush()
