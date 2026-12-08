@@ -188,10 +188,8 @@ async def test_http_work_registers_with_the_owner_work_ledger_and_cleans_up():
         response = await _post_btw(_stub_host(authority))
     assert response.status == 200
     # The ledger exists (registration happened) and drained: cleanup ran.
-    import asyncio
-    async with asyncio.timeout(10):
-        while authority._side_agents:
-            await asyncio.sleep(0.01)
+    from tests.waiting import async_wait_until
+    await async_wait_until(lambda: not authority._side_agents, timeout=10)
     assert authority._side_agents == {}
 
 

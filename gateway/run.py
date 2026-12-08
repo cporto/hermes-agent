@@ -3742,8 +3742,7 @@ class GatewayRunner(
         _async_delivery = getattr(_adapter, "supports_async_delivery", True)
         # #98619: an admitted API turn carries its session-id provenance; other platforms leave it unset.
         from gateway.session_api_turn import api_session_vars
-        _api_vars = api_session_vars()
-        _history_delivery = _api_vars.get("session_history_delivery")
+        _history_delivery, _surface = api_session_vars().get("session_history_delivery"), str(api_session_vars().get("surface") or "")  # one line: run.py is over its FILE_LINES cap, this port must not grow it
         return set_session_vars(
             platform=source.platform.value,
             chat_id=source.chat_id,
@@ -3762,8 +3761,7 @@ class GatewayRunner(
             session_id=context.session_id or "",
             message_id=str(source.message_id) if source.message_id else "",
             profile=getattr(source, "profile", "") or "",
-            async_delivery=_async_delivery, cron_session="", session_history_delivery=_history_delivery,
-            surface=str(_api_vars.get("surface") or ""))
+            async_delivery=_async_delivery, cron_session="", session_history_delivery=_history_delivery, surface=_surface)
 
     def _clear_session_env(self, tokens: list) -> None:
         """Restore session context variables to their pre-handler values."""

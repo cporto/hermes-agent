@@ -44,33 +44,6 @@ def _prefix_names_served_profile(profile: str) -> bool:
 # Per-request /p/<profile>/ selection: set by the profile-prefix middleware, read by handlers.
 _api_request_profile: ContextVar[Optional[str]] = ContextVar(
     "api_server_request_profile", default=None)
-# Client surface (Mercury's X-Hermes-Surface header), strictly sanitized in the middleware
-# before storage; read by the api_server admission so the agent's platform hint knows where
-# it is speaking. Defaults "" (unknown) when the header is absent or fails the allow-list.
-_api_request_surface: ContextVar[str] = ContextVar("api_server_request_surface", default="")
-
-# Strict allow-list for the client surface before it reaches the (client-control-adjacent)
-# system prompt: machine role token only — never prose, spaces, or newlines. Mirrors the
-# session_api_turn._valid_surface re-validation (defense-in-depth).
-_SURFACE_ALLOW_RE = re.compile(r"^[a-z0-9|_-]{0,64}$")
-
-
-def _sanitize_surface_header(raw) -> str:
-    if not isinstance(raw, str):
-        return ""
-    value = raw.strip().lower()
-    return value if _SURFACE_ALLOW_RE.fullmatch(value) else ""
-
-
-class _ArtifactScopeFacade:
-    """Minimal scope for ``artifact_scope_key``: server-derived principal + session + transport family."""
-    __slots__ = ("principal_id", "session_id", "transport_family")
-
-    def __init__(self, principal_id: str, *, session_id: str = "", transport_family: str = ""):
-        self.principal_id = principal_id
-        self.session_id = session_id
-        self.transport_family = transport_family
-
 
 # /v1/capabilities static feature flags (order is part of the JSON shape).
 _STATIC_FEATURE_FLAGS = {
@@ -779,13 +752,6 @@ def _error_response(
 ) -> web.Response:
     """``web.json_response(_openai_error(...), status=...)`` in one call."""
     return web.json_response(_openai_error(message, err_type, param, code), status=status, headers=headers)
-
-
-def _side_question_error(message: str, status: int, code: str) -> web.Response:
-    """``/api/sessions/{id}/btw``'s one error envelope: the OpenAI-style shape ``_error_response``
-    builds, with the route's own switchable ``side_question_*`` code."""
-    return _error_response(message, status, err_type="invalid_request_error" if status < 500 else "server_error",
-                           code=code, headers={"Retry-After": "1"} if status == 503 else None)
 
 
 def _invalid_request(message: str) -> web.Response:
@@ -1568,19 +1534,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             scoped=True)
 
     def _make_surface_middleware(self):
-        """Bind the client surface (X-Hermes-Surface) for ALL routes: the profile-prefix
-        middleware below does the same but only covers /p/<profile>/, so plain-route callers
-        (Mercury) would otherwise leave _api_request_surface unset."""
-
-        @web.middleware
-        async def surface_middleware(request: web.Request, handler):
-            surface_token = _api_request_surface.set(
-                _sanitize_surface_header(request.headers.get("X-Hermes-Surface", "")))
-            try:
-                return await handler(request)
-            finally:
-                _api_request_surface.reset(surface_token)
-        return surface_middleware
+        from gateway.platforms.api_server_carries import make_surface_middleware
+        return make_surface_middleware()
 
     def _make_profile_prefix_middleware(self):
         """Reject unknown /p/<profile>/ prefixes and scope the request home."""
@@ -3105,41 +3060,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
     @_admit_api_agent_request
     async def _handle_session_btw(self, request: web.Request) -> web.Response:
         """POST /api/sessions/{session_id}/btw — a side question over the session's context,
-        answered inline: the TUI verb's machinery on the HTTP surface (never the FIFO, never the
-        transcript — ``gateway/session_tui_side.py`` ``answer_session_side_question``). One error
-        envelope: the OpenAI shape with a ``side_question_*`` code."""
-        from persistence import AuthorityRefusal
-        from gateway.session_tui_side import answer_session_side_question
-        # No session authority on this deployment is unavailability, not an unknown session.
-        authority = getattr(self.gateway_runner, "session_authority", None)
-        if authority is None:
-            return _side_question_error("No session authority on this deployment", 503,
-                                        "side_question_unavailable")
-        # Same concurrency cap the chat route answers to before doing any work.
-        limited = self._concurrency_limited_response()
-        if limited is not None:
-            return limited
-        session_id = request.match_info["session_id"]
-        # Existence is the STORE's truth, chat-route semantics (``_get_existing_session_or_404``):
-        # a store-present session that is not live is valid and takes the one-shot path.
-        _session, err = await self._get_existing_session_or_404(session_id)
-        if err is not None:
-            if err.status == 404:
-                return _side_question_error(f"Session not found: {session_id}", 404,
-                                            "side_question_unknown_session")
-            return _side_question_error("Session database unavailable", 503, "side_question_unavailable")
-        body, err = await self._read_json_body(request)
-        text = body.get("text") if not err else None
-        if err is not None or not isinstance(text, str) or not text.strip():
-            return _side_question_error("text must be a non-empty string", 400, "side_question_invalid_text")
-        try:
-            answer = await answer_session_side_question(authority, session_id, text)
-        except AuthorityRefusal as exc:  # admission closed (drain) or another pre-work refusal
-            return _side_question_error(str(exc), 503, "side_question_unavailable")
-        except Exception as exc:
-            logger.warning("Side question failed for session %s", session_id, exc_info=True)
-            return _side_question_error(f"Side question failed: {exc}", 502, "side_question_failed")
-        return web.json_response({"answer": answer, "kind": "side_question"})
+        answered inline (body in ``api_server_carries``: fork-only route, kept out of the
+        adapter's FILE_LINES cap)."""
+        from gateway.platforms.api_server_carries import handle_session_btw
+        return await handle_session_btw(self, request)
 
     @_admit_api_agent_request
     async def _handle_session_chat_stream(self, request: web.Request) -> web.StreamResponse:
@@ -3170,37 +3094,11 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         self._set_run_status(
             run_id, "queued", session_id=session_id, model=ctx["body"].get("model", self._model_name))
 
-        # Reasoning deltas are coalesced before they reach the wire: every frame
-        # joins the replayable run stream (GET /v1/runs/{id}/events), so per-token
-        # emission would inflate replay in proportion to reasoning tokens (a
-        # 23k-token reasoning turn would otherwise become 23k frames).
-        _r_buf: list[str] = []
-        _r_lock = threading.Lock()
-        _r_t0: float | None = None
-
-        def _flush_reasoning() -> None:
-            nonlocal _r_t0
-            with _r_lock:
-                text = "".join(_r_buf)
-                _r_buf.clear()
-                _r_t0 = None
-            if text:
-                events.enqueue("tool.progress", {"message_id": message_id,
-                                                 "tool_name": "_thinking",
-                                                 "delta": text})
-
-        def _reasoning(delta: str) -> None:
-            nonlocal _r_t0
-            if not isinstance(delta, str) or not delta:
-                return
-            with _r_lock:
-                if _r_t0 is None:
-                    _r_t0 = time.monotonic()
-                _r_buf.append(delta)
-                buffered = sum(len(x) for x in _r_buf)
-                due = buffered >= 256 or (time.monotonic() - _r_t0) >= 0.25
-            if due:
-                _flush_reasoning()
+        # Reasoning deltas coalesce before they reach the wire (``api_server_carries``):
+        # per-token frames would inflate the replayable run stream in proportion to tokens.
+        from gateway.platforms.api_server_carries import ReasoningCoalescer
+        _reasoning_coalescer = ReasoningCoalescer(events.enqueue, message_id)
+        _flush_reasoning = _reasoning_coalescer.flush
 
         def _delta(delta: str) -> None:
             if delta:
@@ -3242,10 +3140,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 try:
                     from hermes_cli.config import load_config as _load_cfg_display
                     _show_reasoning = resolve_display_setting(
-                        _load_cfg_display(), "api_server", "show_reasoning", False)
+                        await asyncio.to_thread(_load_cfg_display), "api_server", "show_reasoning", False)
                 except Exception:
                     _show_reasoning = False
-                _reasoning_kw = {"reasoning_callback": _reasoning} if _show_reasoning else {}
+                _reasoning_kw = {"reasoning_callback": _reasoning_coalescer.on_delta} if _show_reasoning else {}
                 result, usage = await self._run_agent(
                     conversation_history=history, stream_delta_callback=_delta,
                     tool_progress_callback=_tool_progress, interim_assistant_callback=_commentary,

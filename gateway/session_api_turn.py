@@ -94,7 +94,7 @@ def _valid_surface(value):
 def _request_surface():
     """The authenticated request's client surface (Mercury's X-Hermes-Surface header),
     as the middleware derived + sanitized it; never client JSON."""
-    from gateway.platforms.api_server import _api_request_surface
+    from gateway.platforms.api_server_carries import _api_request_surface
     value = _api_request_surface.get()
     return value if _valid_surface(value) else None
 

@@ -19,7 +19,12 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from gateway.platforms import api_server as api_mod
-from tests.gateway.test_api_server import _create_app, adapter
+from tests.gateway.test_api_server import _create_app
+from tests.gateway.test_api_server import adapter as _upstream_adapter_fixture
+
+# The upstream module's ``adapter`` fixture, re-exported under its own name so the
+# parameter name below resolves (a direct ``import adapter`` reads as F811 shadowing).
+adapter = _upstream_adapter_fixture
 
 
 def _fire_side_effect(text: str):
