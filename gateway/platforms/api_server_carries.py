@@ -147,7 +147,9 @@ async def reasoning_display_kw(coalescer: ReasoningCoalescer) -> dict:
     import asyncio
     import logging
 
-    from gateway.display_config import resolve_display_setting
+    # Resolve through api_server's module attribute so tests patch the same seam
+    # (patch.object(api_mod, "resolve_display_setting", ...)) the inline block used.
+    from gateway.platforms.api_server import resolve_display_setting
     from hermes_cli.config import load_config
 
     try:
