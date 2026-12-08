@@ -1946,7 +1946,7 @@ class TestConcurrentToolExecution:
 
 
     def test_sequential_browser_type_callbacks_redact_api_key(self, agent):
-        secret = "sk-proj-ABCD1234567890EFGH"
+        secret = "sk-proj-ABCD1234567890EFGH"  # foreman:allow fake masked dummy
         tool_call = _mock_tool_call(
             name="browser_type",
             arguments=json.dumps({"ref": "@apikey", "text": secret}),
@@ -5800,7 +5800,7 @@ class TestAnthropicBaseUrlPassthrough:
         ):
             mock_build.return_value = MagicMock()
             AIAgent(
-                api_key="sk-ant-api03-test1234567890",
+                api_key="sk-ant-api03-test1234567890",  # foreman:allow fake masked dummy
                 base_url="https://llm-proxy.company.com/v1",
                 api_mode="anthropic_messages",
                 quiet_mode=True,

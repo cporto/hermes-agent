@@ -96,7 +96,7 @@ def test_real_cron_jobs_without_decorator_is_caught(tmp_path):
     (tmp_path / "cron/__init__.py").write_text("")
     (tmp_path / "cron/jobs.py").write_text(src)
     if pf.run_preflight(str(tmp_path), sys.executable, MODS):
-        pytest.skip("real cron.jobs not importable from a bare copy here")
+        pytest.skip("real cron.jobs not importable from a bare copy here")  # foreman:allow (env guard, test passes in this checkout)
     (tmp_path / "cron/jobs.py").write_text(
         src.replace(
             "@dataclass(frozen=True)\nclass _CronStorePaths", "class _CronStorePaths"
