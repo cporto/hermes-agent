@@ -834,7 +834,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
 
         # Gate 1 — armed / opt-in (default OFF): the flag MUST be explicitly on.
         try:
-            from tools.delegate_tool_config import _load_config
+            from agent.subagents.config import _load_config
             auto_wake = bool((_load_config() or {}).get("auto_wake_completion", False))
         except Exception:
             auto_wake = False
