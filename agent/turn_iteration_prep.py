@@ -1,7 +1,7 @@
 """Outer-iteration bookkeeping for the conversation turn loop, in call order:
 ``begin_iteration`` (pending redirect, interrupt / review-budget / iteration-budget exits),
 ``prepare_iteration`` (``agent:step`` callback, skill-nudge counter, pre-API ``/steer`` drain as a
-standalone user row after the newest tool result, run-budget wrap-up notice, tool_call
+standalone user row appended after a live tool-result tail, run-budget wrap-up notice, tool_call
 argument sanitization, interrupt-placeholder ghost-row neutralisation, role-alternation repair),
 ``announce_api_call`` (verbose summary / quiet spinner) and, after the retry loop,
 ``apply_retry_restarts`` (consumes the ``TurnRetryState`` restart flags). Nothing here
@@ -22,6 +22,7 @@ from agent.turn_context_compaction import _reanchor
 from agent.turn_truncation import boosted_output_cap
 
 logger = logging.getLogger("agent.conversation_loop")
+
 
 def _anchors_current_turn(messages: Any, idx: Any, user_message: Any) -> bool:
     """True when ``messages[idx]`` is this turn's user row (verbatim, or its user-originated view)."""
@@ -186,14 +187,11 @@ def prepare_iteration(
     # 401 was a storm, and the pool benched the sole credential for all of them.
     agent._adopt_nous_key_before_expiry()
 
-    # Drain a /steer sent during the last API call so it lands THIS iteration. Delivered as a
-    # standalone user row after the newest tool result (never smeared onto the tool row: that
-    # row is already persisted append-only, so replay would diverge from the live request and
-    # break the prompt cache — same contract as apply_pending_steer_to_tool_results).
-    _pre_api_steer_uid = getattr(agent, "_pending_steer_uid", None)
-    _pre_api_steer = agent._drain_pending_steer()
-    if _pre_api_steer:
-        _inject_steer_after_newest_tool_result(agent, messages, _pre_api_steer, _pre_api_steer_uid)
+    # Deliver a /steer sent during the last API call THIS iteration, but only when a tool result
+    # is the live tail: it is appended there as a standalone user row (never smeared onto the
+    # tool row, never inserted mid-list). Otherwise it stays buffered for the post-tool drain or
+    # the turn-end hand-back, so no row already sent or persisted is ever reordered.
+    _deliver_pending_steer_at_tool_tail(agent, messages)
 
     # One-shot run-budget wrap-up notice at 80% of agent.run_budget_seconds, appended to the
     # newest tool result; off with no budget.
@@ -296,28 +294,33 @@ def _previous_tool_round(messages: Any) -> list:
     return []
 
 
-def _inject_steer_after_newest_tool_result(agent: Any, messages: Any, steer_text: str, steer_uid=None) -> None:
-    """Append the steer marker as a standalone user row after the newest tool message; with no
-    tool message, put the text back so the post-tool-execution drain delivers it later."""
-    for _si in range(len(messages) - 1, -1, -1):
-        _sm = messages[_si]
-        if isinstance(_sm, dict) and _sm.get("role") == "tool":
-            from agent.prompt_builder import steer_user_row
-            from agent.context_compressor import _DB_PERSISTED_MARKER
-            _row = steer_user_row(steer_text)
-            if steer_uid:
-                _row["message_uid"] = steer_uid
-            # The accept-time persist may have already written this steer durably as
-            # a display_kind=steer row; stamp the LIVE row so the next flush does NOT
-            # write a second durable copy (exactly one steer row in the transcript).
-            if getattr(agent, "_steer_durably_persisted", False):
-                _row[_DB_PERSISTED_MARKER] = True
-                agent._steer_durably_persisted = False
-            messages.insert(_si + 1, _row)
-            logger.debug("Pre-API-call steer drain: appended user row after tool msg at index %d", _si)
-            return
-    from agent.agent_runtime_helpers import _requeue_pending_steer
-    _requeue_pending_steer(agent, steer_text, steer_uid)
+def _deliver_pending_steer_at_tool_tail(agent: Any, messages: Any) -> bool:
+    """Drain the pending steer and append it as a standalone user row, only when
+    ``messages[-1]`` is a tool result (the live tail). Otherwise drain nothing: the steer stays
+    in its buffer, tickets and order untouched, for ``apply_pending_steer_to_tool_results`` or
+    the turn finalizer's hand-back. Never inserts mid-list: rows before the tail belong to an
+    earlier turn or were already sent and flushed append-only, so an insert would make the
+    live request differ from every replay of state.db and break the prompt cache."""
+    if not (messages and isinstance(messages[-1], dict) and messages[-1].get("role") == "tool"):
+        return False
+    _steer_uid = getattr(agent, "_pending_steer_uid", None)
+    steer_text = agent._drain_pending_steer()
+    if not steer_text:
+        return False
+    from agent.prompt_builder import steer_user_row
+    _row = steer_user_row(steer_text)
+    if _steer_uid:
+        _row["message_uid"] = _steer_uid
+    # The accept-time persist may have already written this steer durably as
+    # a display_kind=steer row; stamp the LIVE row so the next flush does NOT
+    # write a second durable copy (exactly one steer row in the transcript).
+    if getattr(agent, "_steer_durably_persisted", False):
+        from agent.context_compressor import _DB_PERSISTED_MARKER
+        _row[_DB_PERSISTED_MARKER] = True
+        agent._steer_durably_persisted = False
+    messages.append(_row)
+    logger.debug("Pre-API-call steer drain: appended user row after the tool-result tail")
+    return True
 
 
 @dataclass
@@ -394,6 +397,9 @@ def begin_iteration(
 
     _redirect_text = agent._drain_pending_redirect()
     if _redirect_text:
+        # A steer accepted while a tool result is still the tail lands there first; once the
+        # correction rows follow, the tail is no longer a tool result and an insert would bury it.
+        _deliver_pending_steer_at_tool_tail(agent, messages)
         _apply_active_turn_redirect(agent, messages, _redirect_text)
         if isinstance(original_user_message, str):
             original_user_message = (

@@ -648,6 +648,46 @@ def _mirror_turn_to_memory(
             )
 
 
+def _settle_leftover_steer(agent, result, messages, conversation_history) -> None:
+    """Hand back a leftover /steer and clear the interrupt at turn end.
+
+    A /steer landing after the final assistant turn has no tool batch to drain into; hand it
+    back so it becomes the next user turn instead of being lost. A gateway transfer (ticketed)
+    stays buffered: the claim's settlement returns it to its own queue place. The user's own Stop
+    is the exception: handing a steer back would start the turn they just stopped, so it is
+    dropped (a ticketed transfer unread, so its owner's withdraw still reclaims it). Read live,
+    not from the loop's ``interrupted`` snapshot: a Stop during finalizer cleanup counts too.
+
+    Fork carry: persist the handed-back steer DURABLY as a display_kind=steer user row so it
+    survives even if no live client replays ``pending_steer`` (e.g. the SSE client disconnected
+    and never returns to replay). SKIP when the accept-time persist already wrote it durably
+    (``_steer_durably_persisted``) — that path is the primary guard and runs on interrupt; this
+    finalizer persist is the fallback for when accept-time couldn't (tail was user, or no session
+    db). Either way the transcript has EXACTLY one steer row. Appending role=user after the
+    shaped assistant tail keeps alternation legal. Best-effort — never mask the turn result."""
+    from agent.interrupt_control import settle_turn_end_steer
+
+    # The drain clears the stable uid slot, so capture it BEFORE settling (key for the
+    # durable row below).
+    _leftover_uid = getattr(agent, "_pending_steer_uid", None)
+    leftover = settle_turn_end_steer(agent)
+    if leftover:
+        result["pending_steer"] = leftover
+        if not getattr(agent, "_steer_durably_persisted", False):
+            try:
+                from agent.conversation_loop import logger
+                from agent.prompt_builder import steer_user_row
+
+                _row = steer_user_row(leftover)
+                if _leftover_uid:
+                    _row["message_uid"] = _leftover_uid
+                messages.append(_row)
+                agent._persist_session(messages, conversation_history)
+            except Exception:
+                logger.exception("[finalize] failed to persist leftover steer durably")
+        agent._steer_durably_persisted = False
+
+
 def finalize_turn(
     agent, *, final_response, api_call_count, interrupted, failed, messages, conversation_history,
     effective_task_id, turn_id, user_message, original_user_message, _should_review_memory,
@@ -878,38 +918,11 @@ def finalize_turn(
     # Cleanup failures are surfaced, but the response is returned either way (#8049).
     if _cleanup_errors:
         result["cleanup_errors"] = _cleanup_errors
-    # A /steer landing after the final assistant turn has no tool batch to drain into;
-    # hand it back so it becomes the next user turn instead of being lost. A gateway transfer
-    # (ticketed) stays buffered: the claim's settlement returns it to its own queue place.
-    _leftover_uid = getattr(agent, "_pending_steer_uid", None)
-    _leftover_steer = (getattr(agent, "_drain_leftover_steer", None) or agent._drain_pending_steer)()
-    if _leftover_steer:
-        result["pending_steer"] = _leftover_steer
-        # Durable persistence: write the steer as a display_kind=steer user row so it
-        # survives even if no live client replays `pending_steer` (e.g. the SSE client
-        # disconnected and never returns to replay — the case where Carlos's nudge was
-        # previously lost entirely). SKIP when the accept-time persist (api_server_runs
-        # _handle_steer_run) already wrote it durably — that path is the primary guard
-        # and runs on interrupt; this finalizer persist is the fallback for when accept-
-        # time couldn't (tail was user, or no session db). Either way the transcript has
-        # EXACTLY one steer row. Appending role=user after the shaped assistant tail
-        # keeps alternation legal. Best-effort — never mask the turn result.
-        if not getattr(agent, "_steer_durably_persisted", False):
-            try:
-                from agent.prompt_builder import steer_user_row
-                _row = steer_user_row(_leftover_steer)
-                if _leftover_uid:
-                    _row["message_uid"] = _leftover_uid
-                messages.append(_row)
-                agent._persist_session(messages, conversation_history)
-            except Exception:
-                logger.exception("[finalize] failed to persist leftover steer durably")
-        agent._steer_durably_persisted = False
     agent._response_was_previewed = False
     agent._reused_response_text = None
     if interrupted and agent._interrupt_message:
         result["interrupt_message"] = agent._interrupt_message
-    agent.clear_interrupt()
+    _settle_leftover_steer(agent, result, messages, conversation_history)
     agent._stream_callback = None  # don't leak into future calls
 
     # A voice turn's model route ends with the turn: memory sync and the background review
