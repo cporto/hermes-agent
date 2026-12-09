@@ -14,6 +14,7 @@ from typing import Any, Generator, Mapping, Optional, Sequence
 from persistence import AuthorityRefusal, RetiredSessionError, SessionId
 from persistence.authority.vocabulary import OwnerRule
 from persistence.core.conventions import UNTRUSTED_INSTANT, stored_instant
+from persistence.core.identity import JsonValue
 from persistence.conversation.sessions import (
     END_REASON_SESSION_RESET, ArchiveChange, CanonicalTitleLocked, CronRunEntry, CronRunIdentity, DeclaredScopeIdentity, DeleteManyOutcome,
     ONBOARDING_RUN_KEY, LiveListingFacts, LiveListingRow, NewSession, OnboardingAdvance, PendingAdmissionRef, PickerFacts,

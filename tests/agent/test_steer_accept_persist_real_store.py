@@ -13,7 +13,7 @@ from agent.interrupt_control import InterruptControlMixin
 from persistence.conversation.messages import TranscriptRead
 from tests.fixtures.storage_read import transcript_rows
 from tests.fixtures.storage_seed import seed_session
-from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle  # noqa: F401 (fixture)
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
 pytestmark = pytest.mark.usefixtures("close_storage_handles")

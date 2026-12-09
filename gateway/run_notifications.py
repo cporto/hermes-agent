@@ -851,8 +851,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             try:
                 ensure = getattr(adapter, "_ensure_session_db", None)
                 db = await asyncio.to_thread(ensure) if callable(ensure) else None
-                if db is not None and await asyncio.to_thread(
-                        db.delegation_delivery_exists, raw_sid, delegation_id):
+                exists = getattr(db, "delegation_delivery_exists", None) if db is not None else None
+                if exists is not None and await asyncio.to_thread(exists, raw_sid, delegation_id):
                     async def _skip_duplicate_wake() -> None:
                         logger.info(
                             "Async delegation completion %s already delivered on session %s; skipping duplicate wake",

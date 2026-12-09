@@ -71,7 +71,7 @@ ENV_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s
 def staged_diff() -> str:
     return subprocess.run(
         ["git", "diff", "--cached", "-U0", "--no-color"],
-        capture_output=True, text=True, check=True,
+        capture_output=True, text=True, check=True, timeout=60,
     ).stdout
 
 

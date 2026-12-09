@@ -43,7 +43,7 @@ def _local_ipv4_addresses() -> list[str]:
     addrs = {"0.0.0.0", "127.0.0.1"}
     got = False
     try:
-        for _name, entries in socket.getifaddrs():
+        for _name, entries in socket.getifaddrs():  # ty: ignore[missing-attribute] -- Unix-only API; absent on Windows, guarded by except AttributeError below
             for entry in entries:
                 if entry.family == socket.AF_INET:
                     addrs.add(entry.address)
@@ -69,7 +69,7 @@ def _local_ipv4_addresses() -> list[str]:
                 addrs.add(sockaddr[0])
         except OSError:
             pass
-    return sorted(addrs)
+    return sorted(str(addr) for addr in addrs)
 
 
 async def _any_local_live_listener(port: int) -> bool:

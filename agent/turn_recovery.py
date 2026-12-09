@@ -55,9 +55,9 @@ def _provider_event(status, kind, model, provider="", base_url=""):
     try:
         path = os.path.join(os.path.expanduser("~"), ".hermes", "recovery", "provider-events.jsonl")
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "a") as fh:
+        with open(path, "a", encoding="utf-8") as fh:
             fh.write(_json.dumps({
-                "ts": _dt.datetime.utcnow().isoformat(timespec="seconds") + "Z",
+                "ts": _dt.datetime.now(_dt.UTC).isoformat(timespec="seconds") + "Z",
                 "provider": provider or "",
                 "status": status,
                 "model": model or "",

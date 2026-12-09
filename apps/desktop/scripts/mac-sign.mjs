@@ -19,8 +19,7 @@ export function getAppSigningResult(packager) {
 export function createMacSigner(policy, { env = process.env, makeCache = createMacSignCache, team = identityTeam, sign: signApp } = {}) {
   return async (opts, packager) => {
     const target = opts.platform === 'mas' ? (opts.type === 'development' ? 'mas-dev' : 'mas') : 'mac'
-    // electron-builder 27 added a 4th `identity` param (Nullish); we pass undefined to keep prior behavior.
-    const optionsForFile = await packager.helper.getOptionsForFile(opts.app, target, policy, undefined)
+    const optionsForFile = await packager.helper.getOptionsForFile(opts.app, target, policy)
     const inheritedIgnore = opts.ignore
     /** @param {string} file */
     const ignored = file => (typeof inheritedIgnore === 'function' && inheritedIgnore(file)) || policy.ignore(file)
