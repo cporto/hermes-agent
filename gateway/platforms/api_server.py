@@ -1241,7 +1241,7 @@ def _webui_sidecar_title(home, session_id):
         cached = _webui_sidecar_title_cache.get(key)
         if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
             return cached[2]
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8-sig") as f:
             data = json.load(f)
         title = data.get("title")
         title = title.strip() if isinstance(title, str) and title.strip() else None

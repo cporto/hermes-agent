@@ -157,7 +157,7 @@ def _redact_known_secrets(text: str) -> str:
             for filename in secrets_dir.iterdir():
                 if filename.is_file():
                     try:
-                        content = filename.read_text().strip()
+                        content = filename.read_text(encoding="utf-8-sig").strip()
                         if len(content) >= 8:
                             __SECRETS[content] = f"<REDACTED:{filename.name}>"
                     except OSError:
@@ -168,7 +168,7 @@ def _redact_known_secrets(text: str) -> str:
         env_file = home / ".env"
         if env_file.is_file():
             try:
-                env_content = env_file.read_text()
+                env_content = env_file.read_text(encoding="utf-8-sig")
                 for line in env_content.splitlines():
                     match = re.match(r"^([A-Za-z0-9_]+)=", line)
                     if match:
