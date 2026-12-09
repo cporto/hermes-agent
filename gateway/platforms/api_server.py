@@ -25,7 +25,7 @@ import time
 import uuid
 from datetime import datetime, timezone, UTC
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 
 # _resolve_request_profile result for a /p/<profile>/ prefix this gateway does not serve (-> 404);
 # distinct from None (no prefix / multiplexing off -> default profile).
@@ -928,7 +928,7 @@ def _error_response(
     return web.json_response(_openai_error(message, err_type, param, code), status=status, headers=headers)
 
 
-def _side_question_error(message: str, status: int, code: str) -> web.Response:
+def _side_question_error(message: str, status: int, code: str) -> web.Response:  # ty: ignore[missing-union-attribute] -- aiohttp is optional (web is None only without it)
     """``/api/sessions/{id}/btw``'s one error envelope: the OpenAI-style shape ``_error_response``
     builds, with the route's own switchable ``side_question_*`` code."""
     return _error_response(message, status, err_type="invalid_request_error" if status < 500 else "server_error",
@@ -1755,8 +1755,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         middleware below does the same but only covers /p/<profile>/, so plain-route callers
         (Mercury) would otherwise leave _api_request_surface unset."""
 
-        @web.middleware
-        async def surface_middleware(request: web.Request, handler):
+        @web.middleware  # ty: ignore[missing-union-attribute] -- aiohttp is optional (web is None only without it)
+        async def surface_middleware(request: web.Request, handler):  # ty: ignore[missing-union-attribute] -- aiohttp is optional (web is None only without it)
             surface_token = _api_request_surface.set(
                 _sanitize_surface_header(request.headers.get("X-Hermes-Surface", "")))
             try:
@@ -2974,6 +2974,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         session, err = await self._get_existing_session_or_404(request.match_info["session_id"])
         if err:
             return err
+        assert session is not None  # the 404 above carries the failure; the two are exclusive
 
         # overlay for single session (WebUI-sidecar title), fails soft
         try:
@@ -3135,7 +3136,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         return web.json_response({"object": "hermes.session", "session": await self._session_response(fork)}, status=201)
 
     @_require_auth
-    async def _handle_rewind_session(self, request: web.Request) -> web.Response:
+    async def _handle_rewind_session(self, request: web.Request) -> web.Response:  # ty: ignore[missing-union-attribute] -- aiohttp is optional (web is None only without it)
         """POST /api/sessions/{session_id}/rewind — rewind-to-point for Edit.
 
         Truncates the session's ACTIVE transcript to just BEFORE the given user
@@ -3157,6 +3158,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         if err:
             return err
         raw = body.get("message_id")
+        if raw is None:
+            return _error_response("message_id must be an integer", 400, code="invalid_message_id")
         try:
             target = int(raw)
         except (TypeError, ValueError):
@@ -3196,13 +3199,13 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             return _error_response("Rewind failed; transcript was not changed", 409, code="rewind_rejected")
         # New head = the last kept active message's row id (newest row before the rewind point).
         new_head_id = truncated[-1].get("_row_id") if truncated else None
-        return web.json_response({
+        return web.json_response({  # ty: ignore[missing-union-attribute] -- aiohttp is optional (web is None only without it)
             "object": "rewind", "session_id": resolved_id,
             "rewound_count": len(history) - idx, "target_message_id": target,
             "target_text": target_text, "new_head_id": new_head_id})
 
     @_require_auth
-    async def _handle_session_approval(self, request: web.Request) -> web.Response:
+    async def _handle_session_approval(self, request: web.Request) -> web.Response:  # ty: ignore[missing-union-attribute] -- aiohttp is optional (web is None only without it)
         """POST /api/sessions/{session_id}/approval — resolve a pending interactive approval.
 
         Companion to the native session SSE's interactive-approval opt-in (Mercury's
@@ -3247,7 +3250,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         from gateway.platforms.api_server_runs import TERMINAL_STATUSES
         from approval.gate import resolve_gateway_approval, gateway_queue_keys
         run_ids = []
-        for run_id, status in self._run_statuses.items():
+        for run_id, status in self._run_statuses.items():  # ty: ignore[missing-attribute] -- injected by _api_runs._initialize_run_state(self) in __init__
             if status.get("session_id") != session_id:
                 continue
             if status.get("status") in TERMINAL_STATUSES:
@@ -3258,7 +3261,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         # (park_key, request_id_is_strict):
         #   run-scoped leg — authoritative map, FIFO (no request_id; turn-unique key is safe).
         run_legs = [
-            (self._run_approval_sessions.get(rid) or rid, False)
+            (self._run_approval_sessions.get(rid) or rid, False)  # ty: ignore[missing-attribute] -- injected by _api_runs._initialize_run_state(self) in __init__
             for _, rid in run_ids
         ]
         #   session-scoped legs — the producer's actual queue keys for this session (the
@@ -3301,16 +3304,16 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                     logger.warning(
                         "[api_server] session approval resolve 0: session=%s legs=%s qkeys=%s notify=%s q=%s runs=%s",
                         session_id, resolve_legs, _qkeys, _nkeys, _qdetail,
-                        {rid: st.get("status") for rid, st in list(self._run_statuses.items())[:40]})
+                        {rid: st.get("status") for rid, st in list(self._run_statuses.items())[:40]})  # ty: ignore[missing-attribute] -- injected by _api_runs._initialize_run_state(self) in __init__
                 except Exception as exc2:
                     logger.warning("[api_server] session approval resolve 0 diag failed: %r", exc2)
         except Exception as exc:
             logger.exception("[api_server] session approval resolve failed for %s", session_id)
             return _error_response(_redact_api_error_text(exc), 500, code="approval_resolve_failed")
-        return web.json_response({"object": "approval", "session_id": session_id, "resolved": resolved})
+        return web.json_response({"object": "approval", "session_id": session_id, "resolved": resolved})  # ty: ignore[missing-union-attribute] -- aiohttp is optional (web is None only without it)
 
     @_require_auth
-    async def _handle_session_clarify(self, request: web.Request) -> web.Response:
+    async def _handle_session_clarify(self, request: web.Request) -> web.Response:  # ty: ignore[missing-union-attribute] -- aiohttp is optional (web is None only without it)
         """POST /api/sessions/{session_id}/clarify - resolve a pending interactive clarify.
 
         Companion to the native session SSE's interactive-clarify opt-in (Mercury's
@@ -3342,7 +3345,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             return _error_response(
                 "No pending clarify with that id on this gateway (already resolved, "
                 "cancelled, or expired)", 409, code="clarify_not_found")
-        return web.json_response({"object": "clarify", "session_id": session_id,
+        return web.json_response({"object": "clarify", "session_id": session_id,  # ty: ignore[missing-union-attribute] -- aiohttp is optional (web is None only without it)
                                   "clarify_id": clarify_id, "resolved": True})
 
     async def _prepare_session_chat(self, request: web.Request) -> tuple:
@@ -3447,7 +3450,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         # before this runs, so resolve the window from the model-metadata ladder using
         # the requested model (the client sends it), else the gateway default model.
         # The sanitizer below preserves these fields only when >0.
-        if not runtime.get("context_window") or runtime.get("context_window") <= 0:
+        _context_window = runtime.get("context_window")
+        if not _context_window or _context_window <= 0:
             _req = runtime_request.get("requested") or {}
             _model = _req.get("model") or runtime.get("model")
             if not _model:
@@ -3662,7 +3666,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             headers=headers)
 
     @_admit_api_agent_request
-    async def _handle_session_btw(self, request: web.Request) -> web.Response:
+    async def _handle_session_btw(self, request: web.Request) -> web.Response:  # ty: ignore[missing-union-attribute] -- aiohttp is optional (web is None only without it)
         """POST /api/sessions/{session_id}/btw — a side question over the session's context,
         answered inline: the TUI verb's machinery on the HTTP surface (never the FIFO, never the
         transcript — ``gateway/session_tui_side.py`` ``answer_session_side_question``). One error
@@ -3698,7 +3702,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         except Exception as exc:
             logger.warning("Side question failed for session %s", session_id, exc_info=True)
             return _side_question_error(f"Side question failed: {exc}", 502, "side_question_failed")
-        return web.json_response({"answer": answer, "kind": "side_question"})
+        return web.json_response({"answer": answer, "kind": "side_question"})  # ty: ignore[missing-union-attribute] -- aiohttp is optional (web is None only without it)
 
     @_admit_api_agent_request
     async def _handle_session_chat_stream(self, request: web.Request) -> web.StreamResponse:
@@ -3728,8 +3732,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         # stays the single thread-safe writer; the consuming loop below fans each frame
         # into _RunStream (which assigns its own seq for Last-Event-ID) and mirrors the
         # terminal sentinel, so active-run discovery sees this run as long as it lives.
-        self._run_streams[run_id] = _RunStream()
-        self._run_streams_created[run_id] = time.time()
+        self._run_streams[run_id] = _RunStream()  # ty: ignore[missing-attribute] -- injected by _api_runs._initialize_run_state(self) in __init__
+        self._run_streams_created[run_id] = time.time()  # ty: ignore[missing-attribute] -- injected by _api_runs._initialize_run_state(self) in __init__
         # Claim ownership inside the request's profile scope before any run-keyed state
         # exists, so /v1/runs/{id}* control is confined to the starting profile.
         # See #93689.
@@ -3884,14 +3888,14 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                         _load_cfg_display(), "api_server", "show_reasoning", False)
                 except Exception:
                     _show_reasoning = False
-                _reasoning_kw = {"reasoning_callback": _reasoning} if _show_reasoning else {}
+                _reasoning_kw: dict[str, Any] = {"reasoning_callback": _reasoning} if _show_reasoning else {}
                 result, usage = await self._run_agent(
                     conversation_history=history, stream_delta_callback=_delta,
                     tool_progress_callback=_tool_progress, interim_assistant_callback=_commentary,
                     active_run_id=run_id, approval_notify_callback=approval_notify,
                     approval_session_key=run_id, clarify_notify_callback=_clarify_notify,
                     **_reasoning_kw,
-                    **ctx["run_kwargs"])
+                    **cast("dict[str, Any]", ctx["run_kwargs"]))
                 await events.flush()
                 is_dict = isinstance(result, dict)
                 final_response = _resolve_media_to_data_urls(result.get("final_response", "") if is_dict else "")
@@ -3977,7 +3981,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             try:
                 while True:
                     item = await queue.get()
-                    mirror = self._run_streams.get(run_id)
+                    mirror = self._run_streams.get(run_id)  # ty: ignore[missing-attribute] -- injected by _api_runs._initialize_run_state(self) in __init__
                     if item is None:
                         if mirror is not None:
                             mirror.put_nowait(None)
@@ -3993,8 +3997,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             finally:
                 # Release the transport so ownership drops at terminal, as before (completed-run
                 # catch-up is served by refreshLive()/transcript, not this stream).
-                self._run_streams.pop(run_id, None)
-                self._run_streams_created.pop(run_id, None)
+                self._run_streams.pop(run_id, None)  # ty: ignore[missing-attribute] -- injected by _api_runs._initialize_run_state(self) in __init__
+                self._run_streams_created.pop(run_id, None)  # ty: ignore[missing-attribute] -- injected by _api_runs._initialize_run_state(self) in __init__
                 self._release_run_owner_if_forgotten(run_id)
 
         self._track_background_task(asyncio.create_task(_pump_run_events()))
@@ -4103,7 +4107,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         # clarify: a refresh/re-open would otherwise cancel the live question within ~1s, so
         # the reconnect path (Mercury pending-controls poll) has nothing left to re-show.
         pending_control = False
-        sess_id = (self._run_statuses.get(run_id) or {}).get("session_id")
+        sess_id = (self._run_statuses.get(run_id) or {}).get("session_id")  # ty: ignore[missing-attribute] -- injected by _api_runs._initialize_run_state(self) in __init__
         if sess_id:
             try:
                 from approval import clarify_gateway as _cmod
@@ -4643,7 +4647,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                     self._shutdown_interruptible_agents[id(agent)] = agent
                     # Passed only when set: a human turn keeps today's call shape.
                     author_kwargs = {"turn_author": turn_author} if turn_author is not None else {}
-                    conversation_kwargs = dict(
+                    conversation_kwargs: dict[str, Any] = dict(
                         user_message=user_message,
                         conversation_history=conversation_history,
                         task_id=effective_task_id,

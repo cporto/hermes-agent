@@ -29,7 +29,7 @@ def _recover_tasks_from_json_string(tasks: Any) -> tuple[Optional[list[dict[str,
         return None, "Provide either 'goal' (single task) or 'tasks' (batch)."
     try:
         parsed = json.loads(raw)
-    except json.JSONDecodeError as exc:
+    except json.JSONDecodeError:
         # Recovery pass: tolerate unescaped control chars (literal newlines etc.)
         # that LLM-emitted JSON often carries inside string values.
         try:

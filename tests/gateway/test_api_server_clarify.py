@@ -100,7 +100,7 @@ async def test_clarify_resolve_route_unblocks_waiter_and_fails_closed():
                         f"http://127.0.0.1:{port}/api/sessions/{session_id}",
                         headers=_auth("test-clarify-key"),
                     ) as response:
-                        response.status  # best-effort cleanup
+                        _ = response.status  # best-effort cleanup
             except Exception:
                 pass
         await adapter.disconnect()
@@ -151,7 +151,7 @@ async def test_clarify_literal_skip_is_honored_not_answered():
                     f"http://127.0.0.1:{port}/api/sessions/{session_id}",
                     headers=_auth("test-clarify-key"),
                 ) as response:
-                    response.status
+                    _ = response.status
         await adapter.disconnect()
         adapter._site = None
 
