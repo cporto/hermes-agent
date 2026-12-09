@@ -62,8 +62,8 @@ export function StickyHumanMessageContainer({
     <>
       <div
         className={cn(
-          pinned ? 'sticky' : 'relative',
-          'group/user-message z-40 -mx-4 flex w-[calc(100%+2rem)] min-w-0 max-w-none flex-col items-stretch gap-0 self-end overflow-visible px-4 pb-(--conversation-turn-gap) pt-1'
+          pinned ? 'relative' : 'relative',
+          'group/user-message -mx-4 flex w-[calc(100%+2rem)] min-w-0 max-w-none flex-col items-stretch gap-0 self-end overflow-visible px-4 pb-(--conversation-turn-gap) pt-1'
         )}
         data-message-id={messageId}
         data-prompt-unpinned={pinned ? undefined : ''}

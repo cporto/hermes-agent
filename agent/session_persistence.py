@@ -177,6 +177,33 @@ def _db_flush_scan_start(agent, messages: list[dict]) -> int:
     return scan_start
 
 
+def _durable_attachments(content: Any) -> Optional[list[dict[str, Any]]]:
+    """Sibling extractor to ``_durable_content``: record image refs (data URLs) from the ORIGINAL
+    live content so they survive in history, while the text projection keeps ``[screenshot]``.
+
+    Returns a list of ``{url, mime?}`` for image content-parts, or ``None`` when the message carries
+    no images. ``mime`` is parsed from the ``data:`` scheme when present (image_url type only).
+    """
+    if not isinstance(content, list):
+        return None
+    out: list[dict[str, Any]] = []
+    for p in content:
+        if not isinstance(p, dict) or p.get("type") not in _IMAGE_PART_TYPES:
+            continue
+        img = p.get("image_url")
+        url = (img or {}).get("url") if isinstance(img, dict) else None
+        if not isinstance(url, str) or not url:
+            continue
+        entry: dict[str, Any] = {"url": url}
+        if url.startswith("data:"):
+            header = url[5:].partition(",")[0]
+            mime = header.split(";")[0] if header else None
+            if mime:
+                entry["mime"] = mime
+        out.append(entry)
+    return out or None
+
+
 def _db_flush_row(agent, msg: dict, is_current_turn_user: bool) -> dict[str, Any]:
     """Build the session-db row for ``msg``, applying the persist override to THIS row only."""
     role = msg.get("role", "unknown")
@@ -208,6 +235,7 @@ def _db_flush_row(agent, msg: dict, is_current_turn_user: bool) -> dict[str, Any
         "_compressed_summary": bool(msg.get(COMPRESSED_SUMMARY_METADATA_KEY)),
         "timestamp": timestamp, "api_content": api_content,
         "display_kind": _summary_display_kind(msg), "display_metadata": msg.get("display_metadata"),
+        "attachments": _durable_attachments(content),
         # Load-bearing for restart drain-window recovery dedup.
         "platform_message_id": msg.get("platform_message_id") or msg.get("message_id"),
         "observed": bool(msg.get("observed")),
@@ -319,6 +347,9 @@ def _db_flush_collect(agent, messages: list[dict], conversation_history: Optiona
             # context intact while transcript pollers omit unsolicited presentation.
             msg["display_kind"] = "hidden"
             msg["display_metadata"] = {**(msg.get("display_metadata") or {}), "notification_category": "diagnostic"}
+        notif_display_kind = getattr(agent, "_notification_user_display_kind", None)
+        if notif_display_kind and not is_history and msg.get("role") == "user" and not msg.get("display_kind"):
+            msg["display_kind"] = notif_display_kind
         if msg.get("role") == "tool" and not msg.get(TOOL_CALL_UID):
             # A result whose call was flushed in an earlier batch: pair it with the uid that assistant row
             # minted (same-batch pairing happens inside the insert).

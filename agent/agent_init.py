@@ -435,7 +435,14 @@ _CONTROL_STATE: dict[str, Any] = {
     # /steer: the drain hook appends the note to the last tool result after the current
     # batch — no interrupt, no new user turn (role alternation preserved).
     "_pending_steer": None,
+    "_pending_steer_uid": None,  # one stable message_uid per logical steer, minted in steer()
     "_pending_steer_lock": threading.Lock,
+    # Durable accept-time steer persistence (for /steer across every surface). _steer_durably_persisted
+    # is True once the accept write landed; the drain/finalizer stamp _DB_PERSISTED_MARKER and reset it.
+    # _steer_durable_uid is the uid of that durable row. Both are reset together with the pending slots
+    # on hard_cancel so a stale flag can never poison the next steer (flag leak).
+    "_steer_durably_persisted": False,
+    "_steer_durable_uid": None,
     # Active-turn redirect: keep the valid turn prefix, cancel only the in-flight request,
     # rebuild the tail with the correction. Drained at a role-safe boundary.
     "_pending_redirect": None,
@@ -448,6 +455,7 @@ _CONTROL_STATE: dict[str, Any] = {
     "_delegate_depth": 0,
     "_active_children": list,
     "_active_children_lock": threading.Lock,
+    "_delegate_spawning": False,
     # Background review (agent/background_review.py): the run is installed before the worker
     # starts and fences its first provider phase; the agent pointer enables interrupt fan-out.
     "_background_review_agent": None,

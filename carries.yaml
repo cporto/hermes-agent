@@ -1,0 +1,138 @@
+# Machine-checkable carry inventory for the hermes-agent fork.
+#
+# Fork: branch main, HEAD b313540d60, ~195 carried commits over upstream base 75d0a09b08.
+# Every entry below was verified by grep against the live tree and every referenced
+# test file verified to exist (and pass) before this file was written.
+#
+# Fields:
+#   name    - stable carry id
+#   pattern - ERE grep pattern; EVERY file in `files` must match it in the live tree
+#   files   - files that must carry the signature
+#   tests   - owning test files; must exist and pass (run by verify-carries.sh)
+#
+# Note on patterns: where the audit grep (e.g. literal "answer_") does not appear
+# verbatim in every listed file, the pattern was widened to the tightest ERE that
+# matches all listed files (see approval-card-answer and secret-gate below).
+#
+# Parsed by verify-carries.sh; keep this shape exactly:
+#   - name: <id>
+#     pattern: '<ERE>'
+#     files:
+#       - <path>
+#     tests:
+#       - <path>
+
+- name: session-actor-rename
+  pattern: 'SessionActor'
+  files:
+    - gateway/session_api_turn.py
+    - gateway/session_group_controls.py
+    - gateway/platforms/api_server_authority_runs.py
+    - hermes_cli/web_server_sessions.py
+  tests:
+    - tests/gateway/test_session_api.py
+
+- name: approval-card-answer
+  pattern: 'answer_|card'
+  files:
+    - approval/gate.py
+    - approval/context.py
+    - approval/gateway_wait.py
+  tests:
+    - tests/approval/test_approval.py
+
+- name: clarify-helpers
+  pattern: 'clarify'
+  files:
+    - approval/clarify_gateway.py
+    - approval/clarify_batch.py
+  tests:
+    - tests/gateway/test_api_server_clarify.py
+
+- name: interactive-approval-optin
+  pattern: 'interactive'
+  files:
+    - approval/gate.py
+    - approval/prompt.py
+  tests:
+    - tests/approval/test_approval.py
+
+- name: weak-model-salvage
+  pattern: '_get_max_iterations|salvage'
+  files:
+    - agent/subagents/spawn.py
+  tests:
+    - tests/tools/test_delegate_salvage.py
+
+- name: session-keyed-approval-grants
+  pattern: 'chat_session'
+  files:
+    - gateway/platforms/api_server.py
+  tests:
+    - tests/gateway/test_api_server.py
+
+- name: fireworks-pricing
+  pattern: '[Ff]ireworks'
+  files:
+    - agent/usage_pricing.py
+    - agent/models_dev.py
+  tests:
+    - tests/agent/test_usage_pricing.py
+
+- name: hermes-surface-bind
+  pattern: 'HERMES_SURFACE'
+  files:
+    - gateway/session_context.py
+  tests:
+    - tests/gateway/test_api_server_surface_header.py
+
+- name: btw-side-question
+  pattern: 'side.question|/btw'
+  files:
+    - gateway/slash_commands.py
+    - gateway/session_tui_side.py
+  tests:
+    - tests/gateway/test_session_tui_side.py
+    - tests/gateway/test_api_server_side_question_route.py
+
+- name: sse-reasoning-stream
+  pattern: 'reasoning'
+  files:
+    - gateway/session_api_turn.py
+  tests:
+    - tests/gateway/test_api_server_session_chat_reasoning.py
+
+- name: precommit-secret-gate
+  # scripts/check_secrets_staged.py does not contain its own filename; its
+  # docstring ("Pre-commit secret gate.") is the signature there. lefthook.yml
+  # carries both forms.
+  pattern: 'check_secrets_staged|secret gate'
+  files:
+    - scripts/check_secrets_staged.py
+    - lefthook.yml
+  tests:
+    - tests/scripts/test_check_secrets_staged.py
+
+- name: attachments-worker-wire-key
+  pattern: 'attachments'
+  files:
+    - persistence/workers/vocabulary.py
+  tests:
+    - tests/gateway/test_managed_worker_images.py
+    - tests/e2e/core/kanban/test_kanban_worker_contract.py
+
+- name: mercury-routes
+  pattern: 'saved-prompts|context_window'
+  files:
+    - gateway/platforms/api_server.py
+  tests:
+    - tests/gateway/test_api_server.py
+    - tests/gateway/test_context_window_runtime.py
+
+- name: media-stream-inlining
+  pattern: '_MediaStreamBuffer'
+  files:
+    - gateway/platforms/api_server.py
+    - gateway/platforms/api_server_openai_routes.py
+  tests:
+    - tests/gateway/test_api_server_media_data_urls.py

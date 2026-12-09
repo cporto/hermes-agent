@@ -13,6 +13,14 @@ templates:
 
 pre-commit:
   jobs:
+    - name: secret gate
+      # Blocks a staged credential before it can be committed. This repo is
+      # PUBLIC, so a key here is world-readable the moment it is pushed.
+      # Scans the staged diff only (fast, and it answers "does this commit
+      # carry a secret"). .env is gitignored; .env.example is tracked, so it
+      # gets an extra check that its values are placeholders.
+      run: python3 scripts/check_secrets_staged.py
+
     - name: lint python
       glob: "*.py" # glob filter
       run: "{just} ruff {staged_files}"

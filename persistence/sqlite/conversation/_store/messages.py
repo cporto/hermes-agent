@@ -91,6 +91,66 @@ def _decode_content(content: Any) -> Any:
     return content
 
 
+def _encode_attachments(attachments: Any) -> Optional[str]:
+    """Serialize ``attachments`` (a list of image refs ``{url, mime?}``) for its TEXT column. An already-serialized
+    JSON string passes through, not double-encoded (same defence as ``_encode_display_metadata``)."""
+    if attachments is None or attachments == "":
+        return None
+    if isinstance(attachments, str):
+        return attachments
+    try:
+        return json.dumps(attachments)
+    except (TypeError, ValueError):
+        return None
+
+
+def _decode_attachments(attachments: Any) -> list[dict[str, Any]]:
+    """Parse the ``attachments`` TEXT column back into a list of image refs; ``[]`` for absent/malformed
+    values so no caller ever re-embeds the raw JSON string."""
+    if not attachments:
+        return []
+    if not isinstance(attachments, str):
+        return [a for a in attachments if isinstance(a, dict)] if isinstance(attachments, (list, tuple)) else []
+    try:
+        value = json.loads(attachments)
+    except (json.JSONDecodeError, TypeError):
+        return []
+    return [a for a in value if isinstance(a, dict)] if isinstance(value, list) else []
+
+
+def _attachments_from_message(msg: dict[str, Any]) -> Any:
+    """Image refs to persist for ``msg``: the caller-set ``attachments`` if present, else extracted from the image
+    parts of a multimodal ``content`` list (``mime`` parsed from a ``data:`` URL). The durable text projection
+    keeps ``[screenshot]``; this sibling column is what lets history render the image again."""
+    existing = msg.get("attachments")
+    if existing not in (None, ""):
+        return existing
+    content = msg.get("content")
+    if not isinstance(content, list) or not content:
+        return None
+    image_types = {"image_url"}
+    try:
+        from agent.session_persistence import _IMAGE_PART_TYPES
+        image_types = set(_IMAGE_PART_TYPES)
+    except Exception:
+        pass
+    out: list[dict[str, Any]] = []
+    for part in content:
+        if not isinstance(part, dict) or part.get("type") not in image_types:
+            continue
+        img = part.get("image_url")
+        url = (img or {}).get("url") if isinstance(img, dict) else None
+        if not isinstance(url, str) or not url:
+            continue
+        entry: dict[str, Any] = {"url": url}
+        if url.startswith("data:"):
+            mime = url[5:].partition(",")[0].split(";")[0]
+            if mime:
+                entry["mime"] = mime
+        out.append(entry)
+    return out or None
+
+
 def _encode_display_metadata(display_metadata: Any) -> Optional[str]:
     """Serialize ``display_metadata`` for its TEXT column; an already-serialized JSON string
     (import/replace paths) is not double-encoded."""
@@ -224,7 +284,8 @@ def _message_row_params(holder: StoreHolder, session_id: str, role: str, msg: di
         _str_or_none(msg.get("api_content")), _str_or_none(msg.get("display_kind")),
         display_metadata, _display_identity(_display_dedupe_key(holder, identity_row)),
         message_uid_or_none(msg), _absorbed_uids_json(msg),
-        _tool_call_uids_json(msg), _tool_call_uid_or_none(msg))
+        _tool_call_uids_json(msg), _tool_call_uid_or_none(msg),
+        _encode_attachments(_attachments_from_message(msg)))
 
 
 def _stamp_tool_call_uids(msg: dict[str, Any], tool_calls: Any, batch_index: dict[str, str]) -> None:
@@ -330,7 +391,7 @@ def append_message(
     api_content: Optional[str] = None, display_kind: Optional[str] = None,
     display_metadata: Optional[dict[str, Any]] = None, compression_lock_holder: Optional[str] = None,
     turn_lease_holder: Optional[str] = None, turn_lease_ttl_seconds: float = 300.0,
-    message_uid: Optional[str] = None) -> int:
+    message_uid: Optional[str] = None, attachments: Any = None) -> int:
     """Append one message; returns the row id and bumps the session counters. ``platform_message_id``:
     the platform's own id. ``api_content``: byte-fidelity sidecar, the exact string sent to the API when
     it differed from ``content``, stored as sent except lone surrogates. ``message_uid``: the id a caller
@@ -807,16 +868,26 @@ def _archive_named_rows(
         _carried_tail_ids, _carried_tail_slots, _resolve_carried_row_ids, _tail_originals,
     )
     active_ids = [int(row["id"]) for row in conn.execute(_ACTIVE_IDS_SQL, (session_id,)).fetchall()]
+    # #82956: the in-order prefix of compacted_messages already present verbatim as the leading live rows
+    # (the no-op / "method:none" case, N -> N) keeps its rows in place (id and message_uid stamped,
+    # still active) instead of being archived and re-inserted, which doubled the stored rows per pass.
+    live = conn.execute(_LIVE_IDENTITY_SQL, (session_id, len(compacted_messages) + 1)).fetchall()
+    # Only a pure no-op pass keeps rows in place: any carried/held/tail work means the contract rewinds or archives
+    # those originals, so a row it names must never be kept live.
+    kept = 0 if (carried_messages or tail_count > 0) else _stamp_kept_live_prefix(holder, live, compacted_messages)
+    kept_ids = [int(row[0]) for row in live[:kept]]
+    kept_set = set(kept_ids)
+    kept_tool_calls = sum(_tool_calls_len(row[4], scalar=1) for row in live[:kept])
     covered_set = set(covered)
     carried_ids = _resolve_carried_row_ids(holder, conn, session_id, carried_messages or [])
     covered_set.update(carried_ids)
-    unseen = [row_id for row_id in active_ids if row_id not in covered_set]
-    covered_active = [row_id for row_id in active_ids if row_id in covered_set]
+    unseen = [row_id for row_id in active_ids if row_id not in covered_set and row_id not in kept_set]
+    covered_active = [row_id for row_id in active_ids if row_id in covered_set and row_id not in kept_set]
     # An unseen row the compacted set already carries is superseded by that copy, not cloned (#137197).
     carried_unseen, weak_claims = _carried_tail_ids(holder, conn, unseen, compacted_messages)
     clone_ids = [row_id for row_id in unseen if row_id not in carried_unseen]
     tail_below = tail_count - _carried_tail_slots(carried_unseen, len(compacted_messages), tail_count)
-    rewind_ids = list(carried_ids)
+    rewind_ids = [row_id for row_id in carried_ids if row_id not in kept_set]
     if tail_below > 0:
         rewind_ids += _tail_originals(covered_active, tail_below, merged_away)
     # A weak claim (a rewritten carry naming the row) is archived as compacted history, never rewound out of display.
@@ -828,12 +899,17 @@ def _archive_named_rows(
             "UPDATE messages SET active = 0, compacted = 0 "
             f"WHERE session_id = ? AND id IN ({placeholders})",
             [session_id, *rewind_ids])
-    conn.execute(_ARCHIVE_ACTIVE_SQL, (session_id,))
+    if kept_ids:
+        conn.execute(f"{_ARCHIVE_ACTIVE_SQL} AND id NOT IN ({_placeholders(kept_ids)})", [session_id, *kept_ids])
+    else:
+        conn.execute(_ARCHIVE_ACTIVE_SQL, (session_id,))
     # Same identity carry as publish_compression_child (#59661): carried tail copies keep the
     # durable row's timestamp so display dedupe still collapses generations. Donors are active-only;
     # the rewound/archived originals above never donate, so this is a no-op for a clean compaction.
-    _carry_parent_timestamps(holder, conn, session_id, compacted_messages)
-    inserted, tool_calls_total = _insert_message_rows(holder, conn, session_id, compacted_messages)
+    _carry_parent_timestamps(holder, conn, session_id, compacted_messages[kept:])
+    inserted, tool_calls_total = _insert_message_rows(holder, conn, session_id, compacted_messages[kept:])
+    inserted += kept  # the preserved leading prefix stays active and counts toward the returned ACTIVE count
+    tool_calls_total += kept_tool_calls
     if clone_ids:
         _ids, unseen_tool_calls = _tail_rows_after_watermark(holder,
             conn,
@@ -939,9 +1015,19 @@ def _archive_and_compact_on_conn(
             conn, session_id, compacted_messages, proved[0], tail_count=tail_count,
             carried_messages=carried_messages, patched_model_config=patched_model_config, patch=patch,
             merged_away=proved[1])
+    # #82956: the in-order prefix of compacted_messages already present verbatim as the leading live rows
+    # (the no-op / "method:none" case, N -> N) keeps its rows in place (id and message_uid stamped,
+    # still active) instead of being archived and re-inserted, which doubled the stored rows per pass.
+    live = conn.execute(_LIVE_IDENTITY_SQL, (session_id, len(compacted_messages) + 1)).fetchall()
+    # Only a pure no-op pass keeps rows in place: any carried/held/tail work means the contract rewinds or archives
+    # those originals, so a row it names must never be kept live.
+    kept = 0 if (carried_messages or tail_count > 0) else _stamp_kept_live_prefix(holder, live, compacted_messages)
+    kept_ids = [int(row[0]) for row in live[:kept]]
+    kept_set = set(kept_ids)
+    kept_tool_calls = sum(_tool_calls_len(row[4], scalar=1) for row in live[:kept])
     tail_ids: list[int] = [] if watermark is None else [int(row["id"]) for row in conn.execute(
         "SELECT id FROM messages WHERE session_id = ? AND active = 1 AND id > ? ORDER BY id",
-        (session_id, int(watermark))).fetchall()]
+        (session_id, int(watermark))).fetchall() if int(row["id"]) not in kept_set]
     # A concurrent-tail row the compacted set already carries is superseded by that copy, not
     # cloned beside it (#137197); its carried dict then has no original below the watermark.
     carried_tail, weak_claims = _carried_tail_ids(holder, conn, tail_ids, compacted_messages)
@@ -963,19 +1049,24 @@ def _archive_and_compact_on_conn(
              int(tail_below) + _uncounted_merged_rows(compacted_messages[-int(tail_count):]))).fetchall()]
     # A weak claim (a rewritten carry naming the row) is archived as compacted history, never rewound out of display.
     rewind_ids += [row_id for row_id in tail_ids if row_id not in weak_claims]
-    rewind_ids = list(dict.fromkeys(rewind_ids))
+    rewind_ids = [row_id for row_id in dict.fromkeys(rewind_ids) if row_id not in kept_set]
     if rewind_ids:
         placeholders = _placeholders(rewind_ids)
         conn.execute("UPDATE messages SET active = 0, compacted = 0 "
             f"WHERE session_id = ? AND id IN ({placeholders})", [session_id, *rewind_ids])
-        conn.execute(f"{_ARCHIVE_ACTIVE_SQL} AND id NOT IN ({placeholders})", [session_id, *rewind_ids])
+        skip_ids = list(dict.fromkeys(rewind_ids + kept_ids))
+        conn.execute(f"{_ARCHIVE_ACTIVE_SQL} AND id NOT IN ({_placeholders(skip_ids)})", [session_id, *skip_ids])
+    elif kept_ids:
+        conn.execute(f"{_ARCHIVE_ACTIVE_SQL} AND id NOT IN ({_placeholders(kept_ids)})", [session_id, *kept_ids])
     else:
         conn.execute(_ARCHIVE_ACTIVE_SQL, (session_id,))
     # Same identity carry as publish_compression_child (#59661): carried tail copies keep the
     # durable row's timestamp so display dedupe still collapses generations. Donors are active-only;
     # the rewound/archived originals above never donate, so this is a no-op for a clean compaction.
-    _carry_parent_timestamps(holder, conn, session_id, compacted_messages)
-    inserted, tool_calls_total = _insert_message_rows(holder, conn, session_id, compacted_messages)
+    _carry_parent_timestamps(holder, conn, session_id, compacted_messages[kept:])
+    inserted, tool_calls_total = _insert_message_rows(holder, conn, session_id, compacted_messages[kept:])
+    inserted += kept  # the preserved leading prefix stays active and counts toward the returned ACTIVE count
+    tool_calls_total += kept_tool_calls
     if clone_ids:
         _clone_message_rows(holder, conn, clone_ids)
         inserted += len(clone_ids)
@@ -1302,6 +1393,8 @@ def _row_to_message_dict(holder: StoreHolder, row, *, warn_context: str, summary
             msg["tool_calls"], [], f"Failed to deserialize tool_calls in {warn_context}, falling back to []")
     if msg.get("display_metadata") is not None:
         msg["display_metadata"] = _decode_display_metadata(msg["display_metadata"])
+    if msg.get("attachments") is not None:
+        msg["attachments"] = _decode_attachments(msg["attachments"]) or None
     # A `SELECT *` picks up every column, including any BLOB added to the schema later; the
     # JSON encoder that serves these dicts over HTTP fails outright on raw bytes. Drop them
     # here, once, rather than needing a new named pop for each future binary column. Known

@@ -690,6 +690,18 @@ def _user_approved(session_key: str, description: str) -> dict:
     return {"approved": True, "message": None, "user_approved": True, "description": description}
 
 
+def gateway_queue_keys() -> list[str]:
+    """Snapshot of the keys currently holding pending gateway approvals (read-only).
+
+    Lets a resolver discover the identifier a gate actually parked an approval under,
+    instead of guessing it. The queue keys are the producer's session keys (e.g. a
+    qualified ``agent:<ns>:<platform>:dm:<chat_id>``), which can differ from a natural
+    ``session_id`` — the exact divergence that turns an approval into an unresolvable 0.
+    """
+    with _lock:
+        return list(_gateway_queues.keys())
+
+
 def _gateway_notify_cb(session_key: str):
     from approval.notify_lease import current
     lease = current(session_key)
@@ -1093,8 +1105,11 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
     from agent.redact import redact_approval_display
 
     smart_denied = False
+    # Opted-in api_server run with a registered card: the guardian never decides for the human.
+    human_can_answer_card = (approval_context._is_api_interactive_approval_opted_in()
+                             and _gateway_notify_cb(session_key) is not None)
     manual_only = not SMART_MANUAL_ONLY_DESCRIPTIONS.isdisjoint(pattern_keys)
-    if smart and not manual_only:
+    if smart and not human_can_answer_card and not manual_only:
         result, smart_denied = _smart_gate(spec, command, description, pattern_key, pattern_keys,
                                            session_key, human_present=is_cli or is_gateway or is_ask)
         if result is not None:

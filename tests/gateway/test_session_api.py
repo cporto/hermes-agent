@@ -340,7 +340,10 @@ async def test_run_agent_binds_api_session_context_for_tool_env(adapter, monkeyp
     assert usage["input_tokens"] == 0
     assert usage["output_tokens"] == 0
     assert usage["total_tokens"] == 0
-    assert "runtime" not in usage
+    # Served-runtime metadata is attached to every finished turn (2d67cd363b); a default
+    # send (no route/requested runtime) reports route_source=global.
+    assert usage["runtime"]["route_source"] == "global"
+    assert result["runtime"] == usage["runtime"]
     assert observed == {
         "task_id": "request-session",
         "context_session_id": "request-session",
@@ -384,7 +387,9 @@ async def test_run_agent_registers_active_run_id_for_steering(adapter, monkeypat
     )
 
     assert result["session_id"] == "request-session"
-    assert usage == {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+    assert {k: v for k, v in usage.items() if k != "runtime"} == {
+        "input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+    assert usage["runtime"]["route_source"] == "global"  # attached to every turn (2d67cd363b)
     assert observed == {"registered": True, "task_id": "request-session"}
     assert "run_steer_test" not in adapter._active_run_agents
 
@@ -393,7 +398,8 @@ async def test_run_agent_registers_active_run_id_for_steering(adapter, monkeypat
 async def test_session_chat_stream_disconnect_keeps_control_refs_until_executor_finishes(
     adapter, session_db
 ):
-    """Disconnects must interrupt the live run without dropping its control refs early."""
+    """A client disconnect must NOT interrupt the run (d33515f11a/bcbccbc571/ed1570da31); the
+    run keeps its control refs so explicit POST /v1/runs/{id}/stop can still reach the agent."""
     session_id = seed_session(session_db, "disconnect-stream-session", "api_server")
     run_started = threading.Event()
     interrupt_called = threading.Event()
@@ -462,21 +468,29 @@ async def test_session_chat_stream_disconnect_keeps_control_refs_until_executor_
         assert run_started.is_set()
         run_id = next(iter(adapter._run_statuses))
 
-        for _ in range(40):
-            if interrupt_called.is_set():
-                break
-            await asyncio.sleep(0.05)
-
-        assert interrupt_called.is_set()
+        # The write error ends the handler, but the run itself carries on.
+        await asyncio.wait_for(handler_task, timeout=5)
+        assert not interrupt_called.is_set(), "a client disconnect must not interrupt the run"
+        assert adapter._run_statuses[run_id]["status"] == "running"
         assert run_id in adapter._active_run_agents
         # Not in _active_run_tasks: session-stream turns are counted via
         # _inflight_agent_runs; a task entry would double-count them in the
         # shutdown drain (active_agent_work_count).
         assert run_id not in adapter._active_run_tasks
-        assert not handler_task.done()
+
+        # Stopping is explicit: POST /v1/runs/{id}/stop reaches the still-registered agent.
+        stop_request = MagicMock()
+        stop_request.headers = {}
+        stop_request.match_info = {"run_id": run_id}
+        stop_response = await adapter._handle_stop_run(stop_request)
+        assert stop_response.status == 200
+        assert interrupt_called.is_set()
 
         allow_finish.set()
-        await handler_task
+        for _ in range(100):
+            if run_id not in adapter._active_run_agents:
+                break
+            await asyncio.sleep(0.05)
 
     assert run_id not in adapter._active_run_agents
 
@@ -1333,8 +1347,14 @@ async def test_session_stream_records_reply_text_for_post_disconnect_recovery(
         assert run_started.is_set()
         run_id = next(iter(adapter._run_statuses))
 
+        # The client is gone; a disconnect no longer interrupts, so the run finishes on its own
+        # once the agent returns. Let it, then wait for the terminal status.
         allow_finish.set()
-        await handler_task
+        await asyncio.wait_for(handler_task, timeout=5)
+        for _ in range(100):
+            if adapter._run_statuses[run_id]["status"] == "completed":
+                break
+            await asyncio.sleep(0.05)
 
     record = adapter._run_statuses[run_id]
     assert record["status"] == "completed"
@@ -1453,3 +1473,77 @@ async def test_interim_commentary_reaches_session_sse_and_responses_stream(adapt
     monkeypatch.setattr("run_agent.AIAgent", CapturingAgent)
     adapter._create_agent(session_id="gated", interim_assistant_callback=lambda *_a, **_k: None)
     assert captured["interim_assistant_callback"] is None
+
+
+@pytest.mark.asyncio
+async def test_patch_session_complete_flag_round_trips(adapter, session_db):
+    """A PATCH {complete} marks the session complete, persists durably, and is projected
+    back to the client as a boolean — mirroring the pinned/archived flag behavior."""
+    session_id = seed_session(session_db, "complete-session", "api_server")
+    app = _create_session_app(adapter)
+
+    async with TestClient(TestServer(app)) as cli:
+        resp = await cli.patch(f"/api/sessions/{session_id}", json={"complete": True})
+        assert resp.status == 200, await resp.text()
+        assert (await resp.json())["session"]["complete"] is True
+
+        # Durable, not just echoed.
+        assert session_db.sessions.get(session_id).complete is True
+
+        resp = await cli.get(f"/api/sessions/{session_id}")
+        assert (await resp.json())["session"]["complete"] is True
+
+        resp = await cli.patch(f"/api/sessions/{session_id}", json={"complete": False})
+        assert (await resp.json())["session"]["complete"] is False
+        assert session_db.sessions.get(session_id).complete is False
+
+
+@pytest.mark.asyncio
+async def test_patch_complete_never_touches_title(adapter, session_db):
+    """Regression: completing a session must PATCH the complete flag and must NOT rename the
+    title (title is unique-constrained). Setting {complete:true} must leave title unchanged."""
+    session_id = seed_session(session_db, "keep-title", "api_server", title="My Session")
+    app = _create_session_app(adapter)
+
+    async with TestClient(TestServer(app)) as cli:
+        resp = await cli.patch(f"/api/sessions/{session_id}", json={"complete": True})
+        assert resp.status == 200, await resp.text()
+        got = (await resp.json())["session"]
+        assert got["complete"] is True
+        assert got["title"] == "My Session", "complete PATCH must not rename the title"
+
+
+@pytest.mark.asyncio
+async def test_patch_complete_rejects_non_boolean(adapter, session_db):
+    session_id = seed_session(session_db, "bad-complete", "api_server")
+    app = _create_session_app(adapter)
+    async with TestClient(TestServer(app)) as cli:
+        resp = await cli.patch(f"/api/sessions/{session_id}", json={"complete": "yes"})
+        assert resp.status == 400
+        assert (await resp.json())["error"]["code"] == "invalid_session_field"
+
+
+def test_two_sessions_complete_without_title_collision(adapter, session_db):
+    """The original repro: completing two same-base-titled sessions used to rename them to a '✓ '-prefixed
+    title and collide on the unique-title constraint. The flag never touches titles, so both complete."""
+    a = seed_session(session_db, "dup-a", "api_server", title="Foo")
+    b = seed_session(session_db, "dup-b", "api_server", title="Foo #2")
+    assert session_db.sessions.set_complete(a, True) is True
+    assert session_db.sessions.set_complete(b, True) is True
+    assert session_db.sessions.get(a).complete is True and session_db.sessions.get(b).complete is True
+    assert session_db.sessions.get(a).title == "Foo" and session_db.sessions.get(b).title == "Foo #2"
+
+
+@pytest.mark.asyncio
+async def test_session_response_surfaces_persisted_context_usage(adapter, session_db):
+    """The on-load context gauge: update_context_usage persists the snapshot and the session response
+    surfaces used/window/model/threshold (the 'Compacts at' figure survives a reload)."""
+    session_id = seed_session(session_db, "ctx-usage", "api_server")
+    assert session_db.sessions.update_context_usage(
+        session_id, {"used": 1200, "window": 200000, "model": "m", "threshold": 150000, "updated_at": 1.5})
+    app = _create_session_app(adapter)
+    async with TestClient(TestServer(app)) as cli:
+        resp = await cli.get(f"/api/sessions/{session_id}")
+        assert resp.status == 200, await resp.text()
+        cu = (await resp.json())["session"]["context_usage"]
+    assert cu == {"used": 1200, "window": 200000, "model": "m", "threshold": 150000, "updated_at": 1.5}

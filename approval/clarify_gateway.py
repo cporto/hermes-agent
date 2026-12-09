@@ -278,6 +278,45 @@ def clear_session(session_key: str) -> int:
     return cancelled
 
 
+def resolve_gateway_clarify_skip_aware(clarify_id: str, response: str) -> bool:
+    """Like :func:`resolve_gateway_clarify`, but honors a literal ``SKIP_WORD`` reply
+    ("skip") by recording the ``SKIPPED`` sentinel. The api_server POST /clarify bridge
+    bypasses the native text-intercept that normally enforces SKIP_WORD, so a client that
+    sends "skip" here would otherwise be stored as a literal answered value; this restores
+    skip semantics. Non-skip replies are stored verbatim (unchanged behaviour)."""
+    with _lock:
+        entry = _entries.get(clarify_id)
+        if entry is None or entry.event.is_set():
+            return False
+        if str(response).strip().casefold() == SKIP_WORD:
+            entry.response = SKIPPED
+        else:
+            entry.response = str(response) if response is not None else ""
+        entry.event.set()
+        return True
+
+
+def find_session_keys_for_session_id(session_id: str) -> list[str]:
+    """All ``_session_index`` keys that address ``session_id``: the bare id and any
+    ``:dm:`` gateway-session variant registered for it. A session's clarify entries may
+    be indexed under either key depending on how the turn entered (an API continuation
+    binds the id, a peer/dm delivery binds ``<key>:dm:<id>``), so resolving 'pending
+    controls' or cancelling for a session must look across both, not just ``session_id``."""
+    with _lock:
+        return [k for k in _session_index
+                if k == session_id or k.endswith(':dm:' + session_id)]
+
+
+def cancel_pending_for_session(session_id: str) -> int:
+    """Cancel every pending clarify that addresses ``session_id`` (bare id and each
+    ``:dm:`` variant) so blocked agent threads don't freeze the session behind a stale
+    prompt; returns how many were cancelled. No-op when nothing is pending."""
+    cancelled = 0
+    for key in find_session_keys_for_session_id(session_id):
+        cancelled += clear_session(key)
+    return cancelled
+
+
 def resolve_clarify_timeout(config: dict) -> int:
     """Clarify timeout (seconds): legacy ``clarify.timeout`` if explicitly set, else
     ``agent.clarify_timeout``, else 90 — the single source of truth for every surface

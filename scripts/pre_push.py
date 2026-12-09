@@ -666,7 +666,7 @@ def _run_job(job: CheckJob, env: dict[str, str] | None = None) -> tuple[CheckJob
         encoding="utf-8",
         errors="replace",
         stdin=subprocess.DEVNULL,
-        timeout=300,
+        timeout=int(os.environ.get("HERMES_PRE_PUSH_TIMEOUT", "300")),
         check=False,
     )
     elapsed = time.monotonic() - t0

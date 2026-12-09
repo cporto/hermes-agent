@@ -279,6 +279,10 @@ def terminal_run_status(result: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     fields: dict[str, Any] = {
         "completed": finished, "partial": bool(result.get("partial")), "interrupted": interrupted,
     }
+    if result.get("resumed_from_checkpoint"):
+        # S3 honest state: this turn was a checkpoint resume, not a fresh follow-up turn. The
+        # frontend renders a distinct "resumed from checkpoint" receipt.
+        fields["resumed"] = True
     if not finished and result.get("turn_exit_reason"):
         fields["turn_exit_reason"] = str(result["turn_exit_reason"])
     if result.get("pending_steer"):
@@ -317,7 +321,8 @@ def _initialize_run_state(self, *, store_factory) -> None:
     (
         self._run_owners, self._run_streams, self._run_streams_created, self._active_run_agents,
         self._active_run_tasks, self._run_statuses, self._run_approval_sessions,
-    ) = ({} for _ in range(7))
+        self._run_last_progress_at,
+    ) = ({} for _ in range(8))
 
 
 def _http_routes(self) -> list[tuple[str, str, Any]]:
@@ -349,6 +354,9 @@ def _close_run_idempotency_store(self) -> None:
 def _set_run_status(self, run_id: str, status: str, **fields: Any) -> dict[str, Any]:
     """Update pollable run status without exposing private agent objects."""
     now = time.time()
+    # Any status write is run activity: keep the orphan reaper's progress heartbeat
+    # fresh so a run being transitioned is never mistaken for a stalled orphan.
+    self._run_last_progress_at[run_id] = now
     current = self._run_statuses.get(run_id, {})
     previous_status = str(current.get("status") or "")
     field_names = set(fields)
@@ -649,7 +657,25 @@ def _forget_run(self, run_id: str, *tables) -> None:
 def _retire_live_run(self, run_id: str) -> None:
     """Retire agent/task/approval control state once the executor-backed task is done."""
     _forget_run(self, run_id, self._active_run_agents, self._active_run_tasks, self._run_approval_sessions,
-                self._stopping_run_ids, self._shutdown_interrupted_run_ids)
+                self._stopping_run_ids, self._shutdown_interrupted_run_ids, self._run_last_progress_at)
+
+
+def _mark_run_progress(self, run_id: str) -> None:
+    """Record recent run activity so the orphan reaper treats the run as live.
+
+    Bumped by the session-chat stream event queue (every delta/tool/commentary
+    frame) and by _set_run_status. A HUNG executor goes silent here, while a
+    healthy-but-slow run keeps producing events — this progress heartbeat is the
+    only reliable way to tell the two apart once the run is no longer subscribed.
+    """
+    self._run_last_progress_at[run_id] = time.time()
+    # Also refresh widget-visible recency so the polled /v1/widgets "working" pill
+    # stays live across a marathon turn with no status transition. Without this the
+    # recency guard (api_server.py:3549, _WIDGET_LIVE_TTL=120) ages the run out after
+    # 2 min of a live turn and the pill reverts to idle — a live turn reads frozen.
+    cur = self._run_statuses.get(run_id)
+    if cur is not None and cur.get("status") != "completed":
+        cur["updated_at"] = time.time()
 
 
 def _drop_run_transport(self, run_id: str) -> None:
@@ -678,7 +704,8 @@ async def _resolve_live_session_id(self, session_id: str) -> str:
 
 
 async def run_internal_session_turn(self, *, session_id: str, text: str, profile: str,
-                                notification_category: str = "result", _api_server) -> None:
+                                notification_category: str = "result", display_kind: str = "",
+                                _api_server) -> None:
     """Run one background wake turn against a raw session id IN-PROCESS (no HTTP, no API key).
 
     The HTTP wake self-post cannot serve a multiplexed *served* profile: ``/p/<profile>/`` on
@@ -733,6 +760,7 @@ async def run_internal_session_turn(self, *, session_id: str, text: str, profile
                 gateway_session_key=None, **overrides, route=route, requested_runtime={},
                 route_source="global", session_history_delivery="1",
                 notification_category=notification_category,
+                notification_display_kind=display_kind,
             )
             return
         raise RuntimeError(
@@ -1081,8 +1109,7 @@ async def _execute_run_via_live_owner(self, run: _RunLaunch, home, record: dict[
             _finish("cancelled", completed=False, partial=False, interrupted=True)
             return
         if record["status"] == "settled":
-            _finish("completed", completed=True, partial=False, interrupted=False,
-                    output=record.get("reply") or "", usage={})
+            _finish("completed", completed=True, partial=False, interrupted=False, output=_api_server._resolve_media_to_data_urls(record.get("reply") or ""), usage={})
         elif record["status"] == "cancelled":
             _finish("cancelled", completed=False, partial=False, interrupted=True)
         else:
@@ -1203,7 +1230,7 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
                 runtime=served_runtime, requested_runtime=requested if any(requested.values()) else None,
                 route_source=("model_routes" if run.agent_kwargs.get("route")
                               else "raw_request" if any(requested.values()) else "global"))
-            _finish(status, fields, output=result.get("final_response", ""), usage=usage, runtime=served_runtime)
+            _finish(status, fields, output=_api_server._resolve_media_to_data_urls(result.get("final_response", "")), usage=usage, runtime=served_runtime)
     except asyncio.CancelledError:
         _finish("cancelled")
         raise
@@ -1526,7 +1553,14 @@ async def _handle_steer_run(self, request: web.Request, *, _api_server) -> web.R
     if not accepted:
         return _json_error(
             _openai_error, f"Run did not accept steer text: {run_id}", code="steer_not_accepted", status=409)
-    if owned is not None:
+# Persist the steer DURABLY at accept time (best-effort). This now happens inside
+    # agent.steer() itself (agent._persist_pending_steer_durably), so EVERY steering
+    # surface (API route, TUI/desktop, kanban, CLI) gets the crash-safe accept write,
+    # not just this route. The reasoning above still holds: a hard interrupt (SSE
+    # disconnect) can skip both drain sites, so the durable write must land at accept.
+    # agent._persist_pending_steer_durably handles uid minting, the multi-steer
+    # update-by-uid case, and the user;user-wedge note (healed at READ time).
+    if owned is not None and accepted:
         _person_steer_joined(owned)
     _mark_run_event(self, run_id, "run.steered", accepted=True)
     return web.json_response({"object": "hermes.run.steer", "run_id": run_id, "accepted": True})
@@ -1619,6 +1653,34 @@ def _sweep_orphaned_runs_once(self, now: Optional[float] = None) -> None:
             _unregister_approval_notify(self._run_approval_sessions.get(run_id))
             _retire_live_run(self, run_id)
     for run_id, status in list(self._run_statuses.items()):
-        if (status.get("status") in {"completed", "failed", "cancelled"}
+        if (status.get("status") in TERMINAL_STATUSES
                 and now - float(status.get("updated_at", 0) or 0) > self._RUN_STATUS_TTL):
             _forget_run(self, run_id, self._run_statuses, self._run_idempotency_ids)
+    # Reap orphaned non-terminal runs. A run's executor can die or hang without ever
+    # reaching a terminal status (the session-chat turn is executor-thread-backed, so it
+    # never has an asyncio task; a hang keeps its stale _active_run_agents entry forever
+    # because its finally never runs). Such a run would otherwise report active:true for
+    # a DEAD run via GET /api/sessions/{id}/active-run, making Mercury attach to a run
+    # that never emits. Mark it "failed" (a terminal status) once it has made no progress
+    # for _RUN_ORPHAN_STALL_TTL and no live owner/watcher remains — the loop above and
+    # the following TTL then collect the record. The progress heartbeat (_mark_run_progress
+    # via _set_run_status + the session stream) is the discriminator, NOT agent-presence
+    # alone: a hung executor keeps its agent entry, so presence cannot prove liveness.
+    for run_id, status in list(self._run_statuses.items()):
+        if status.get("status") in TERMINAL_STATUSES:
+            continue
+        task = self._active_run_tasks.get(run_id)
+        if task is not None and not task.done():
+            continue  # a live task owns the run
+        stream = self._run_streams.get(run_id)
+        if stream is not None and stream.subscribers:
+            continue  # a client is attached; leave it alone
+        created = float(status.get("created_at", 0) or 0) or 0.0
+        last_progress = float(self._run_last_progress_at.get(run_id) or 0) or created
+        if now - last_progress <= self._RUN_ORPHAN_STALL_TTL:
+            continue  # recent activity -> genuinely working
+        logger.warning("[api_server] reaping orphaned non-terminal run %s (status=%s): no progress for %.0fs",
+                       run_id, status.get("status"), now - last_progress)
+        self._set_run_status(run_id, "failed",
+                             error="Run stopped making progress and no live agent owns it; reaped as orphaned.",
+                             last_event="run.orphaned", finished_at=now)

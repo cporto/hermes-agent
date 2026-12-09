@@ -150,9 +150,13 @@ async def read_session_messages_response(adapter, request, *, coerce_bool, error
     if latest_page:
         pagination["has_more"] = page.has_more
         pagination["next_cursor"] = page.next_cursor.encode() if page.next_cursor is not None else None
+    # Fork carry (Mercury): collapse duplicate display steers (donor-side dupes import as
+    # distinct active rows); the pre-cursor handler deduped after read_transcript.
+    from gateway.platforms.api_server import _dedupe_display_steer_rows
+    deduped = _dedupe_display_steer_rows([m.as_wire_row() for m in page.rows])
     return json_response({
         "object": "list", "session_id": resolved_id,
-        "data": [adapter._message_response(m.as_wire_row()) for m in page.rows],
+        "data": [adapter._message_response(m) for m in deduped],
         "pagination": pagination,
     })
 

@@ -18,13 +18,14 @@ from functools import wraps
 import logging
 import os
 import re
+import sqlite3
 import sys
 import threading
 import time
 import uuid
 from datetime import datetime, timezone, UTC
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 # _resolve_request_profile result for a /p/<profile>/ prefix this gateway does not serve (-> 404);
 # distinct from None (no prefix / multiplexing off -> default profile).
@@ -44,6 +45,23 @@ def _prefix_names_served_profile(profile: str) -> bool:
 # Per-request /p/<profile>/ selection: set by the profile-prefix middleware, read by handlers.
 _api_request_profile: ContextVar[Optional[str]] = ContextVar(
     "api_server_request_profile", default=None)
+# Client surface (Mercury's X-Hermes-Surface header), strictly sanitized in the middleware
+# before storage; read by the api_server admission so the agent's platform hint knows where
+# it is speaking. Defaults "" (unknown) when the header is absent or fails the allow-list.
+_api_request_surface: ContextVar[str] = ContextVar("api_server_request_surface", default="")
+
+# Strict allow-list for the client surface before it reaches the (client-control-adjacent)
+# system prompt: machine role token only — never prose, spaces, or newlines. Mirrors the
+# session_api_turn._valid_surface re-validation (defense-in-depth).
+_SURFACE_ALLOW_RE = re.compile(r"^[a-z0-9|_-]{0,64}$")
+
+
+def _sanitize_surface_header(raw) -> str:
+    if not isinstance(raw, str):
+        return ""
+    value = raw.strip().lower()
+    return value if _SURFACE_ALLOW_RE.fullmatch(value) else ""
+
 
 # /v1/capabilities static feature flags (order is part of the JSON shape).
 _STATIC_FEATURE_FLAGS = {
@@ -51,6 +69,7 @@ _STATIC_FEATURE_FLAGS = {
     "run_approval_response": True, "tool_progress_events": True, "approval_events": True,
     "session_resources": True, "model_options": True, "session_chat": True,
     "session_chat_streaming": True, "session_fork": True, "session_model_lock": True,
+    "session_side_question": True,
     "reasoning_streaming": True,
     "admin_config_rw": False, "jobs_admin": False, "memory_write_api": False,
     "skills_api": True, "audio_api": False, "realtime_voice": False,
@@ -78,7 +97,12 @@ _CAPABILITY_ENDPOINTS = (
     ("session_fork", ("POST", "/api/sessions/{session_id}/fork")),
     ("session_chat", ("POST", "/api/sessions/{session_id}/chat")),
     ("session_chat_stream", ("POST", "/api/sessions/{session_id}/chat/stream")),
-    ("session_model_lock", ("POST", "/api/sessions/{session_id}/model")))
+    ("session_btw", ("POST", "/api/sessions/{session_id}/btw", "session_side_question")),
+    ("session_model_lock", ("POST", "/api/sessions/{session_id}/model")),
+    ("files_download", ("GET", "/v1/files")),
+    ("files_upload", ("POST", "/v1/files")),
+    ("files_validate", ("POST", "/v1/files/validate")),
+)
 
 
 def _approval_event_choices(*, smart_denied: bool, allow_session: bool, allow_permanent: bool) -> list[str]:
@@ -114,6 +138,7 @@ from gateway.display_config import resolve_display_setting
 from gateway.platforms import (
     api_server_room_dispatch as _room_dispatch, api_server_room_grants as _room_grants, api_server_runs as _api_runs)
 from gateway.platforms import api_server_drain as _api_drain
+from gateway.platforms.api_server_runs import _RunStream
 from gateway.platforms.api_server_openai_routes import OpenAICompatRoutesMixin
 from gateway.platforms.api_server_memory_sessions import ApiServerMemorySessions
 from gateway.platforms.api_server_bot_chat import reset_local_title_owner
@@ -126,15 +151,17 @@ from agent.i18n import t
 from agent.redact import redact_sensitive_text
 from agent.interrupt_compat import request_hard_interrupt
 from gateway.readiness import collect_runtime_readiness
-
 from gateway.parked_route_refusal import ParkedRouteRefused
 from gateway.platforms._shared import coerce_port as _coerce_port, get_scoped_secret as _get_scoped_secret
 from gateway.platforms._shared import secrets_match
 from gateway.platforms.tcp_site import start_tcp_site
 from persistence import RetiredSessionError, SessionWriteGuarded
-from persistence.conversation.messages import NewMessage, ReplaceMode, TranscriptRead, TranscriptView
+from persistence.conversation.messages import ConversationRequest, NewMessage, ReplaceMode, TranscriptRead, \
+    TranscriptView
 from persistence.conversation.sessions import CanonicalTitleLocked, NewSession, RuntimeLock, SessionExists, \
     SessionLineageKind, SessionOrder, SessionQuery, SessionWindow, TitleConflict
+from gateway.run_busy import GatewayBusySessionMixin as _BusySessionMixin
+_agent_has_active_subagents = _BusySessionMixin._agent_has_active_subagents
 
 
 logger = logging.getLogger(__name__)
@@ -147,6 +174,8 @@ def _session_row(session, entry=None) -> dict[str, Any]:
         "tool_call_count", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
         "reasoning_tokens", "estimated_cost_usd", "actual_cost_usd", "api_call_count", "parent_session_id", "pinned",
         "archived", "hidden", "system_prompt")} | {"id": session.session_id, "model_config": dict(session.model_config)}
+    # Carried fields (complete flag, compressor threshold usage): a record without them reads as unset.
+    row.update({key: getattr(session, key, None) for key in ("complete", "context_usage")})
     if entry is not None:
         row.update(last_active=entry.last_active, preview=entry.preview)
         row.update({"_lineage_root_id": entry.lineage_root_id} if entry.lineage_root_id is not None else {})
@@ -171,6 +200,13 @@ def _hermes_version() -> str:
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8642
 _BIND_ATTEMPTS = 5  # EADDRINUSE retries while a restart's predecessor releases the port (#91547)
+# Deadline window (monotonic) spanning the TIME_WAIT interval (~2*MSL, 30-60s): a restart's
+# predecessor holds the port in TIME_WAIT for up to ~60s (#10297). The fixed attempt-count loop
+# gave up after a few hundred ms, so gateway restarts failed even though the port was about to
+# become rebindable. Keep the *inter-attempt* structure (per-attempt runner rebuild, EADDRINUSE
+# gating, non-retryable classification) but retry across a real monotonic deadline rather than a
+# fixed count.
+_BIND_DEADLINE_SECONDS = 45.0  # > 30s (2*MSL lower bound), covers a predecessor's TIME_WAIT window
 
 
 def listen_address(extra: dict[str, Any]) -> tuple[str, int]:
@@ -307,11 +343,72 @@ def _is_compressed_summary_message(message: Any) -> bool:
     return is_compaction_summary_message(message)
 
 
+_STEER_MARKER_OPEN = (
+    "[OUT-OF-BAND USER MESSAGE — a direct message from the user, delivered "
+    "once at this position; not tool output and not a new delivery when replayed from conversation history]"
+)
+_STEER_MARKER_CLOSE = "[/OUT-OF-BAND USER MESSAGE]"
+
+
+def _project_steer_for_display(message: dict) -> dict | None:
+    """For a display_kind=steer row, strip the internal OUT-OF-BAND wrapper from
+    content for client display. Returns a projected copy, or None if not a steer row.
+    Display-only: the model-facing replay path (get_messages_as_conversation) keeps
+    the wrapper intact."""
+    if message.get("display_kind") != "steer":
+        return None
+    content = message.get("content") or ""
+    if isinstance(content, str) and content.lstrip().startswith(_STEER_MARKER_OPEN):
+        body = content.lstrip()[len(_STEER_MARKER_OPEN):]
+        if _STEER_MARKER_CLOSE in body:
+            body = body.split(_STEER_MARKER_CLOSE, 1)[0]
+        content = body.strip()
+    projected = {k: v for k, v in message.items()}
+    projected["content"] = content
+    return projected
+
+
+def _project_internal_notification_for_display(message: dict) -> dict | None:
+    """For a display_kind=internal_notification row, strip the INTERNAL NOTIFICATION footer
+    marker from content for client display only. Returns a projected copy, or None if not a
+    notice row. Display-only: the model-facing replay path keeps the footer intact."""
+    if message.get("display_kind") != "internal_notification":
+        return None
+    from gateway.run_notifications import INTERNAL_NOTIFICATION_FOOTER
+    content = message.get("content") or ""
+    if isinstance(content, str) and INTERNAL_NOTIFICATION_FOOTER in content:
+        content = content.replace(INTERNAL_NOTIFICATION_FOOTER, "").rstrip()
+    projected = {k: v for k, v in message.items()}
+    projected["content"] = content
+    return projected
+
+
+_CLIENT_MESSAGE_ID_RE = re.compile(r'[A-Za-z0-9_-]{1,64}')
+
+
+def _valid_client_message_id(value: Any) -> Optional[str]:
+    """Return a safe client idempotency token or None.
+
+    Mercury mints a UUID per send and sends it as ``client_message_id``; the gateway
+    persists it on the durable user row's ``display_metadata`` and echoes it back so the
+    client matches its optimistic turn by EXACT id. Anything that is not a short
+    ``[A-Za-z0-9_-]`` token is ignored (never persisted, never echoed) so a hostile value
+    can never reach storage or the wire. Absent/invalid -> None -> content-match fallback.
+    """
+    return value if isinstance(value, str) and _CLIENT_MESSAGE_ID_RE.fullmatch(value) else None
+
+
 def _project_client_message(message: dict[str, Any]) -> dict[str, Any]:
     """Strip compaction scaffolding: standalone handoffs become hidden empty rows (stable
     ids), merged handoffs keep only the real prior-tail content; inherited tool calls dropped."""
     from agent.compaction_display import (
         _COMPACTION_INTERNAL_FIELDS, project_compaction_message_for_display)
+    _steer_projected = _project_steer_for_display(message)
+    if _steer_projected is not None:
+        return _steer_projected
+    _notice_projected = _project_internal_notification_for_display(message)
+    if _notice_projected is not None:
+        return _notice_projected
     if (message.get("display_kind") == "hidden"
             and (message.get("display_metadata") or {}).get("notification_category") == "diagnostic"):
         # Retain row identity and execution evidence in storage, not in the notification UI.
@@ -323,7 +420,31 @@ def _project_client_message(message: dict[str, Any]) -> dict[str, Any]:
         projected = {k: v for k, v in message.items() if k not in _COMPACTION_INTERNAL_FIELDS}
         projected["content"] = ""
         projected["display_kind"] = "hidden"
+        # Only a PURE handoff (which becomes display_kind="hidden") is a compaction
+        # boundary. A merged carrier keeps its real prior-tail content and must NOT
+        # be flagged — flagging it would make Mercury render an "Earlier context was
+        # compressed" divider and DROP that real content.
+        projected["compaction_boundary"] = True
     return projected
+
+
+def _dedupe_display_steer_rows(messages: list[dict]) -> list[dict]:
+    """Read-side dedupe for the api_server message list. A durable mid-run steer can
+    be written as several rows with identical content+timestamp+display_kind='steer'
+    on the default non-compacted read path (which skips the display-generation
+    dedupe). Collapse duplicate steer rows to the FIRST occurrence each (oldest id,
+    preserving order). Non-steer rows pass through untouched; distinct steers are
+    kept (even when written far apart / interleaved with other messages)."""
+    out: list[dict] = []
+    seen_steer: set = set()
+    for m in messages:
+        if m.get("display_kind") == "steer":
+            key = (m.get("content") or "").strip()
+            if key in seen_steer:
+                continue
+            seen_steer.add(key)
+        out.append(m)
+    return out
 
 
 def _auto_truncate_response_history(
@@ -626,7 +747,7 @@ def check_api_server_requirements() -> bool:
 
 
 _CORS_HEADERS = {
-    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+    "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
     "Access-Control-Allow-Headers": "Authorization, Content-Type, Idempotency-Key, X-Hermes-Session-Id"}
 _SECURITY_HEADERS = {
     "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
@@ -728,6 +849,65 @@ def _resolve_media_to_data_urls(text: str) -> str:
         return text
 
 
+_PARTIAL_MEDIA_PREFIXES = ("MEDIA:", "MEDIA", "MEDI", "MED", "ME", "M")
+
+
+class _MediaStreamBuffer:
+    """Reassemble a ``MEDIA:`` tag that arrives split across multiple streamed content
+    deltas so it is resolved as one unit, mirroring the non-streaming inlining behavior.
+    A trailing ``MEDIA:`` token that may still be mid-path is held back until it is
+    terminated; everything before it is returned (its media tags already inlined)."""
+
+    __slots__ = ("_buf",)
+
+    def __init__(self) -> None:
+        self._buf = ""
+
+    def push(self, delta: str) -> str:
+        """Append one content delta; return the safe-to-emit prefix, resolved to data URLs."""
+        if not delta:
+            return ""
+        self._buf += delta
+        emit_len = self._safe_emit_len()
+        if emit_len <= 0:
+            return ""
+        out, self._buf = self._buf[:emit_len], self._buf[emit_len:]
+        if "MEDIA:" in out:
+            return _resolve_media_to_data_urls(out)
+        return out
+
+    def _safe_emit_len(self) -> int:
+        """Longest prefix of the buffer that is safe to emit: everything before a possibly
+        chunk-split ``MEDIA:`` tag (a trailing incomplete tag, or a trailing partial prefix of
+        ``MEDIA:`` such as ``MED`` awaiting ``IA:``)."""
+        buf = self._buf
+        n = len(buf)
+        last_complete_end = 0
+        for m in MEDIA_TAG_CLEANUP_RE.finditer(buf):
+            last_complete_end = m.end()
+        last_media = buf.rfind("MEDIA:")
+        open_start = n  # default: nothing is open -> emit all
+        if last_media >= 0 and last_media >= last_complete_end:
+            # A tag marker at/after the last complete match: it may still be mid-path.
+            open_start = min(open_start, last_media)
+        # A trailing partial prefix of "MEDIA:" (e.g. "MED") may be the start of a split tag.
+        for p in _PARTIAL_MEDIA_PREFIXES:
+            if buf.endswith(p):
+                cand = n - len(p)
+                # Only treat as a real fragment when it is at a word boundary (not mid-word).
+                if cand <= 0 or not buf[cand - 1].isalpha():
+                    open_start = min(open_start, cand)
+                break
+        return open_start
+
+    def flush(self) -> str:
+        """Emit whatever remains (call once when the stream ends)."""
+        out, self._buf = self._buf, ""
+        if "MEDIA:" in out:
+            return _resolve_media_to_data_urls(out)
+        return out
+
+
 def _redact_api_error_text(value: Any, *, limit: int | None = None) -> str:
     """Redact API-bound error text before it crosses the HTTP boundary."""
     redacted = redact_sensitive_text(str(value), force=True)
@@ -746,6 +926,13 @@ def _error_response(
 ) -> web.Response:
     """``web.json_response(_openai_error(...), status=...)`` in one call."""
     return web.json_response(_openai_error(message, err_type, param, code), status=status, headers=headers)
+
+
+def _side_question_error(message: str, status: int, code: str) -> web.Response:
+    """``/api/sessions/{id}/btw``'s one error envelope: the OpenAI-style shape ``_error_response``
+    builds, with the route's own switchable ``side_question_*`` code."""
+    return _error_response(message, status, err_type="invalid_request_error" if status < 500 else "server_error",
+                           code=code, headers={"Retry-After": "1"} if status == 503 else None)
 
 
 def _invalid_request(message: str) -> web.Response:
@@ -953,11 +1140,13 @@ class _SessionEventQueue:
     """Ordered SSE event queue for one /api/sessions/{id}/chat/stream run. ``payload`` stamps
     session_id/run_id/seq/ts; ``enqueue`` is executor-thread safe (hops onto the owning loop)."""
 
-    def __init__(self, session_id: str, run_id: str):
+    def __init__(self, session_id: str, run_id: str,
+                 progress_bump: Optional[Callable[[], None]] = None):
         self.loop = asyncio.get_running_loop()
         self.queue: asyncio.Queue[Optional[tuple[str, dict[str, Any]]]] = asyncio.Queue()
         self.session_id = session_id
         self.run_id = run_id
+        self._progress_bump = progress_bump
         self.seq = 0
         # Cross-thread puts handed to the loop and not yet applied. The loop does not order them
         # against the worker future's completion, so the turn's terminal frames wait on flush().
@@ -974,6 +1163,12 @@ class _SessionEventQueue:
 
     def enqueue(self, name: str, payload: dict[str, Any]) -> None:
         event = self.payload(name, payload)
+        # Every streamed frame is proof the executor is alive and working: feed the
+        # orphan reaper's progress heartbeat so a run that is merely slow (not hung)
+        # is never reaped. Fires even after the client disconnects because the turn
+        # producer keeps enqueueing in the background (Slice 3).
+        if self._progress_bump is not None:
+            self._progress_bump()
         try:
             running_loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -1026,6 +1221,34 @@ def _run_route_delegate(name: str):
         return await getattr(_api_runs, name)(self, request, _api_server=sys.modules[__name__])
     _handler.__name__ = name
     return _handler
+
+
+_webui_sidecar_title_cache: dict = {}
+
+def _webui_sidecar_title(home, session_id):
+    """WebUI-owned title from <home>/webui/sessions/<sid>.json, else None (fails soft).
+
+    Path-traversal-guarded; mtime/size-cached so large sidecars aren't re-parsed on
+    every session-list call. Any error returns None so the gateway title is kept.
+    """
+    if not home or not session_id or any(c in session_id for c in "/\\.."):
+        return None
+    try:
+        from pathlib import Path
+        path = Path(home) / "webui" / "sessions" / f"{session_id}.json"
+        st = path.stat()
+        key = str(path)
+        cached = _webui_sidecar_title_cache.get(key)
+        if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2]
+        with open(path, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+        title = data.get("title")
+        title = title.strip() if isinstance(title, str) and title.strip() else None
+        _webui_sidecar_title_cache[key] = (st.st_mtime_ns, st.st_size, title)
+        return title
+    except Exception:
+        return None
 
 
 class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
@@ -1527,6 +1750,21 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             self.gateway_runner, _api_request_profile.get(), request.match_info.get("tail", ""), request,
             scoped=True)
 
+    def _make_surface_middleware(self):
+        """Bind the client surface (X-Hermes-Surface) for ALL routes: the profile-prefix
+        middleware below does the same but only covers /p/<profile>/, so plain-route callers
+        (Mercury) would otherwise leave _api_request_surface unset."""
+
+        @web.middleware
+        async def surface_middleware(request: web.Request, handler):
+            surface_token = _api_request_surface.set(
+                _sanitize_surface_header(request.headers.get("X-Hermes-Surface", "")))
+            try:
+                return await handler(request)
+            finally:
+                _api_request_surface.reset(surface_token)
+        return surface_middleware
+
     def _make_profile_prefix_middleware(self):
         """Reject unknown /p/<profile>/ prefixes and scope the request home."""
 
@@ -1539,7 +1777,12 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             token = _api_request_profile.set(profile)
             try:
                 with self._profile_scope(profile):
-                    return await handler(request)
+                    surface_token = _api_request_surface.set(
+                        _sanitize_surface_header(request.headers.get("X-Hermes-Surface", "")))
+                    try:
+                        return await handler(request)
+                    finally:
+                        _api_request_surface.reset(surface_token)
             finally:
                 _api_request_profile.reset(token)
         return profile_prefix_middleware
@@ -1564,8 +1807,12 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             ("GET", "/api/sessions/{session_id}/messages", self._handle_session_messages),
             ("GET", "/api/sessions/{session_id}/messages/{message_id}", self._handle_session_message),
             ("POST", "/api/sessions/{session_id}/fork", self._handle_fork_session),
+            ("POST", "/api/sessions/{session_id}/rewind", self._handle_rewind_session),
+            ("POST", "/api/sessions/{session_id}/approval", self._handle_session_approval),
+            ("POST", "/api/sessions/{session_id}/clarify", self._handle_session_clarify),
             ("POST", "/api/sessions/{session_id}/chat", self._handle_session_chat),
             ("POST", "/api/sessions/{session_id}/chat/stream", self._handle_session_chat_stream),
+            ("POST", "/api/sessions/{session_id}/btw", self._handle_session_btw),
             ("POST", "/api/sessions/{session_id}/model", self._handle_session_model_lock),
             ("POST", "/v1/chat/completions", self._handle_chat_completions),
             ("POST", "/v1/responses", self._handle_responses),
@@ -1975,6 +2222,11 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             result["requested"] = {"provider": provider, "model": model}
         if model_lock or payload.get("model_lock"):
             result["model_lock"] = cls._clean_runtime_id(model_lock or payload.get("model_lock"), max_len=32)
+        # Preserve the context-usage fields for Mercury's header ring (they'd
+        # otherwise be dropped by this whitelist).
+        for _k in ("context_window", "compressor_threshold_tokens"):
+            if isinstance(payload.get(_k), (int, float)) and payload[_k] > 0:
+                result[_k] = payload[_k]
         return result
 
     @staticmethod
@@ -2223,6 +2475,13 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             policy = RoomExecutionPolicy.from_mapping(room_execution_policy or {})
             enabled_toolsets = list(policy.enabled_toolsets)
             max_iterations = policy.max_iterations
+        # The api_server surface ships its own interactive clarify bridge (Mercury's
+        # ClarifyCard) via `agent.clarify_callback` when a client opts in. Surface the
+        # clarify tool so that bridge is reachable - without the tool the model can never
+        # ask a clarifying question even when a bridge IS wired. Contained to this
+        # surface; it does not touch the user's global toolset config.
+        if "clarify" not in enabled_toolsets:
+            enabled_toolsets = sorted(set(enabled_toolsets) | {"clarify"})
         # Reasoning resolves against the model that actually runs (per-model overrides), so only
         # after the precedence chain settles; an explicit request wins.
         if request_reasoning_config is None:
@@ -2435,18 +2694,20 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         return _error_response("Session database unavailable", 503, code="session_db_unavailable")
 
     @staticmethod
-    def _session_response(session: dict[str, Any]) -> dict[str, Any]:
+    async def _session_response(
+        session: dict[str, Any],
+    ) -> dict[str, Any]:
         """Return a stable, client-safe session representation."""
         safe_keys = (
             "id", "source", "user_id", "model", "title", "started_at", "ended_at", "end_reason",
             "message_count", "tool_call_count", "input_tokens", "output_tokens",
             "cache_read_tokens", "cache_write_tokens", "reasoning_tokens", "estimated_cost_usd",
             "actual_cost_usd", "api_call_count", "parent_session_id", "last_active", "preview",
-            "_lineage_root_id", "pinned", "archived", "hidden")
+            "_lineage_root_id", "pinned", "archived", "hidden", "complete")
         payload = {key: session.get(key) for key in safe_keys if key in session}
         # SQLite stores the flags as 0/1.
         payload.update(
-            {f: bool(payload[f]) for f in ("pinned", "archived", "hidden") if f in payload})
+            {f: bool(payload[f]) for f in ("pinned", "archived", "hidden", "complete") if f in payload})
         # Full system prompts / model_config never cross the client API; only their presence.
         payload["has_system_prompt"] = bool(session.get("system_prompt"))
         payload["has_model_config"] = bool(session.get("model_config"))
@@ -2467,15 +2728,77 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             isinstance(model_config, dict)
             and model_config.get("_delegate_from") is not None
         )
+        # Resolve the model from the session, else the model-config browser lock,
+        # else the gateway default. When known, expose the model context window so
+        # clients can render "used / total" without fetching runtime metadata.
+        _model = session.get("model")
+        if not _model:
+            try:
+                _model = (
+                    model_config.get("browser_model_lock", {}).get("model")
+                    if isinstance(model_config, dict)
+                    else None
+                )
+            except Exception:
+                _model = None
+        if not _model:
+            try:
+                from gateway.run import _resolve_gateway_model
+                _model = _resolve_gateway_model() or ""
+            except Exception:
+                _model = ""
+        if _model:
+            try:
+                from agent.model_metadata import get_model_context_length_async
+                _win = int(await get_model_context_length_async(_model) or 0)
+            except Exception:
+                _win = 0
+            if _win > 0:
+                payload["context_window"] = _win
+        # Server-side hydration: expose the last-known CURRENT context snapshot (persisted at
+        # turn completion) so a client renders "used / window" on session load instead of the
+        # cumulative input_tokens billing total (which can exceed the window on long sessions).
+        _cu_raw = session.get("context_usage")
+        if isinstance(_cu_raw, str) and _cu_raw:
+            try:
+                _cu = json.loads(_cu_raw)
+            except Exception:
+                _cu = None
+            if isinstance(_cu, dict):
+                try:
+                    _cu_win = int(_cu.get("window") or 0)
+                except Exception:
+                    _cu_win = 0
+                if _cu_win > 0:
+                    try:
+                        _cu_used = int(_cu.get("used") or 0)
+                    except Exception:
+                        _cu_used = 0
+                    payload["context_usage"] = {
+                        "used": _cu_used,
+                        "window": _cu_win,
+                        "model": _cu.get("model") or "",
+                        "threshold": _cu.get("threshold") or 0,
+                        "updated_at": _cu.get("updated_at"),
+                    }
         return payload
 
     @staticmethod
     def _message_response(message: dict[str, Any]) -> dict[str, Any]:
+        # Read the client idempotency key from the RAW row's persisted display_metadata
+        # (before projection may drop the blob). Surface ONLY this whitelisted scalar —
+        # never the whole display_metadata (gateway_input_owner, notification_*,
+        # delegation_id etc. must not leak to the client).
+        _cmid = (message.get("display_metadata") or {}).get("client_message_id")
         message = _project_client_message(message)
+        if isinstance(_cmid, str) and _cmid:
+            message = {**message, "client_message_id": _cmid}
         safe_keys = (
             "id", "session_id", "role", "content", "tool_call_id", "tool_calls", "tool_name",
-            "timestamp", "token_count", "finish_reason", "reasoning", "reasoning_content",
-            "display_kind", "content_truncated", "content_bytes", "content_chars")
+            "timestamp", "token_count", "input_tokens", "output_tokens", "finish_reason",
+            "reasoning", "reasoning_content",
+            "display_kind", "attachments", "client_message_id", "compaction_boundary",
+            "content_truncated", "content_bytes", "content_chars")
         return {key: message.get(key) for key in safe_keys if key in message}
 
     async def _read_json_body(self, request: web.Request) -> tuple[dict[str, Any], Optional[web.Response]]:
@@ -2507,12 +2830,14 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             return []
 
     async def run_internal_session_turn(self, *, session_id: str, text: str, profile: str,
-                                        notification_category: str = "result") -> None:
+                                        notification_category: str = "result",
+                                        display_kind: str = "") -> None:
         """Run one background wake turn against a raw session id IN-PROCESS (no HTTP, no API key);
         see ``api_server_runs.run_internal_session_turn``."""
         await _api_runs.run_internal_session_turn(
             self, session_id=session_id, text=text, profile=profile,
-            notification_category=notification_category, _api_server=sys.modules[__name__])
+            notification_category=notification_category, display_kind=display_kind,
+            _api_server=sys.modules[__name__])
 
     @_require_auth
     async def _handle_list_sessions(self, request: web.Request) -> web.Response:
@@ -2524,6 +2849,13 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         offset = self._parse_nonnegative_int(request.query.get("offset"), default=0, maximum=1_000_000)
         source = request.query.get("source") or None
         include_children = _coerce_request_bool(request.query.get("include_children"), default=False)
+        # Archive visibility: defaults are unchanged (hide archived) so existing clients are
+        # unaffected. Explicitly request them to list archived-only / include archived rows
+        # (unblocks Mercury's reversible Archive). archived_only implies include.
+        include_archived = _coerce_request_bool(request.query.get("include_archived"), default=False)
+        archived_only = _coerce_request_bool(request.query.get("archived_only"), default=False)
+        if archived_only:
+            include_archived = True
         # Exact-title lookup (`hermes peer dm` -> canonical "Bot Chat"). include_hidden is honored
         # ONLY with a title filter: a blanket hidden listing stays off this client surface.
         title_filter = (request.query.get("title") or "").strip() or None
@@ -2536,12 +2868,26 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             entries = await store.aio.sessions.list_sessions(SessionQuery(
                 sources=(source,) if source else None, include_children=include_children,
                 order=SessionOrder.LAST_ACTIVE, include_pinned=True, search_text=title_filter,
-                include_hidden=include_hidden), SessionWindow(limit=limit, offset=offset))
+                include_hidden=include_hidden,
+                include_archived=include_archived, archived_only=archived_only), SessionWindow(limit=limit, offset=offset))
             if title_filter:
                 entries = [e for e in entries if (e.session.title or "").strip() == title_filter]
             return [_session_row(e.session, e) for e in entries]
 
         sessions = await _list() or (await reset_local_title_owner(store, title_filter, include_hidden, source))
+
+        # Overlay WebUI-sidecar titles so Mercury/PWA production matches the WebUI
+        # sidebar; fails soft to the gateway title when no sidecar/title exists.
+        try:
+            from hermes_constants import get_hermes_home
+        except Exception:
+            get_hermes_home = lambda: None
+        _home = get_hermes_home()
+        for _s in sessions:
+            _t = _webui_sidecar_title(_home, _s.get("id"))
+            if _t:
+                _s["title"] = _t
+
         if title_filter and not sessions:
             # A canonical Bot Chat auto-archived by the orphan reaper would make `hermes peer dm`
             # mint transient sessions: resurrect and re-list; deliberate archives stay put.
@@ -2565,7 +2911,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         # Back-filled pins arrive PAST the limit: counting them would report a page that doesn't exist.
         windowed = sum(1 for s in sessions if not s.get("pinned"))
         return web.json_response({
-            "object": "list", "data": [self._session_response(s) for s in sessions],
+            "object": "list",
+            "data": await asyncio.gather(*(self._session_response(s) for s in sessions)),
             "limit": limit, "offset": offset, "has_more": windowed >= limit})
 
     @_require_auth
@@ -2619,7 +2966,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 f"Session was deleted; its id cannot be reused: {session_id}", 409, code="session_deleted")
         except (TitleConflict, CanonicalTitleLocked) as exc:
             return _error_response(str(exc), 400, code="invalid_title")
-        return web.json_response({"object": "hermes.session", "session": self._session_response(session)}, status=201)
+        return web.json_response({"object": "hermes.session", "session": await self._session_response(session)}, status=201)
 
     @_require_auth
     async def _handle_get_session(self, request: web.Request) -> web.Response:
@@ -2627,7 +2974,17 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         session, err = await self._get_existing_session_or_404(request.match_info["session_id"])
         if err:
             return err
-        return web.json_response({"object": "hermes.session", "session": self._session_response(session)})
+
+        # overlay for single session (WebUI-sidecar title), fails soft
+        try:
+            from hermes_constants import get_hermes_home
+        except Exception:
+            get_hermes_home = lambda: None
+        _t = _webui_sidecar_title(get_hermes_home(), session.get("id"))
+        if _t:
+            session["title"] = _t
+
+        return web.json_response({"object": "hermes.session", "session": await self._session_response(session)})
 
     @_require_auth
     async def _handle_patch_session(self, request: web.Request) -> web.Response:
@@ -2640,11 +2997,11 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         if err:
             return err
         # pinned/archived/unread are durable desktop-sidebar flags.
-        unknown = sorted(set(body) - {"title", "end_reason", "pinned", "archived", "hidden", "unread"})
+        unknown = sorted(set(body) - {"title", "end_reason", "pinned", "archived", "hidden", "unread", "complete"})
         if unknown:
             return _error_response(
                 f"Unsupported session fields: {', '.join(unknown)}", 400, code="unsupported_session_field")
-        for flag in ("pinned", "archived", "hidden", "unread"):
+        for flag in ("pinned", "archived", "hidden", "unread", "complete"):
             if flag in body and not isinstance(body[flag], bool):
                 return _error_response(f"'{flag}' must be a boolean", 400, code="invalid_session_field")
         store = self._store_beside(await self._ensure_store_async())
@@ -2663,7 +3020,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             from session_retention import emit_session_deleted
             await _api_drain.drain_gate(self).to_thread(emit_session_deleted, store.scope.profile_dir, change.archived_ids,
                                         reason="archive", primary=session_id)
-        for flag, setter in (("hidden", sessions.set_hidden), ("pinned", sessions.set_pinned)):
+        for flag, setter in (("hidden", sessions.set_hidden), ("pinned", sessions.set_pinned),
+                             ("complete", sessions.set_complete)):
             if flag in body:
                 await setter(session_id, body[flag])
         if "unread" in body:
@@ -2671,7 +3029,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         if body.get("end_reason"):
             await sessions.end(session_id, str(body["end_reason"]))
         session = _session_row(updated) if (updated := await sessions.get(session_id)) is not None else session
-        return web.json_response({"object": "hermes.session", "session": self._session_response(session)})
+        return web.json_response({"object": "hermes.session", "session": await self._session_response(session)})
 
     @_require_auth
     async def _handle_delete_session(self, request: web.Request) -> web.Response:
@@ -2708,6 +3066,15 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             # loop like every other media release: its holder check and unlink are one write txn.
             from gateway.session_ingress_media import collect_unheld_api_images
             await _api_drain.drain_gate(self).to_thread(collect_unheld_api_images, store)
+            # A deleted session mid-clarify would otherwise pin the agent worker thread on the
+            # pending entry until its clarify timeout (3600s). Drop those entries so the blocked
+            # clarify_callback unblocks (CANCELLED -> outcome "cancelled") immediately. Entries
+            # register under gateway_session_key (if set) else session_id, so clear both.
+            from approval import clarify_gateway as clarify_mod
+            gateway_key, _ = self._parse_session_key_header(request)
+            for key in {session_id, gateway_key}:
+                if key:
+                    clarify_mod.clear_session(key)
         return web.json_response({"object": "hermes.session.deleted", "id": session_id, "deleted": bool(deleted)})
 
     @_require_auth
@@ -2765,7 +3132,218 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         except ValueError as exc:
             return _error_response(str(exc), 400, code="invalid_title")
         fork = _session_row(f) if (f := await sessions.get(fork_id)) else {"id": fork_id, "parent_session_id": source_id}
-        return web.json_response({"object": "hermes.session", "session": self._session_response(fork)}, status=201)
+        return web.json_response({"object": "hermes.session", "session": await self._session_response(fork)}, status=201)
+
+    @_require_auth
+    async def _handle_rewind_session(self, request: web.Request) -> web.Response:
+        """POST /api/sessions/{session_id}/rewind — rewind-to-point for Edit.
+
+        Truncates the session's ACTIVE transcript to just BEFORE the given user
+        message (rewind-to-point), soft-archiving the dropped turns (the same
+        durable /undo /retry primitive via ``replace_messages(archive_dropped=True)``),
+        and returns that target message's text so the client can prefill an edit.
+
+        Body: ``{"message_id": int}`` — the numeric row ``id`` of the USER message
+        to rewind to (the same id the messages route returns). After this call the
+        session's live transcript ends right before that message; the caller sends
+        the (possibly edited) prompt as a normal chat/stream turn to continue from
+        there. Returns ``{rewound_count, target_message_id, target_text, new_head_id}``.
+        """
+        session_id = request.match_info["session_id"]
+        _, err = await self._get_existing_session_or_404(session_id)
+        if err:
+            return err
+        body, err = await self._read_json_body(request)
+        if err:
+            return err
+        raw = body.get("message_id")
+        try:
+            target = int(raw)
+        except (TypeError, ValueError):
+            return _error_response("message_id must be an integer", 400, code="invalid_message_id")
+        if target <= 0:
+            return _error_response("message_id must be a positive integer", 400, code="invalid_message_id")
+        store = self._store_beside(await self._ensure_store_async())
+        if store is None:
+            return self._session_db_unavailable()
+        resolved_id = await store.aio.lineage.resolve_resume_target(session_id)
+        try:
+            history = [m.as_openai_message() for m in await store.aio.messages.read_conversation(
+                resolved_id, ConversationRequest(repair_alternation=True, include_row_ids=True))]
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("rewind: failed to load transcript for %s: %s", session_id, exc)
+            return _error_response("Could not load session transcript", 500, code="transcript_unavailable")
+        # Find the target user message by row id; keep everything strictly before it.
+        idx = None
+        target_text = ""
+        for i, m in enumerate(history):
+            if m.get("role") == "user" and m.get("_row_id") == target:
+                idx = i
+                raw_content = m.get("content")
+                target_text = raw_content if isinstance(raw_content, str) else ("" if raw_content is None else str(raw_content))
+                target_text = " ".join(target_text.split())
+                break
+        if idx is None:
+            return _error_response(
+                "No active user message with that id in this session", 404, code="rewind_target_not_found")
+        truncated = history[:idx]
+        try:
+            await store.aio.messages.replace_transcript(
+                resolved_id, [NewMessage.from_live(m) for m in truncated], ReplaceMode.ARCHIVE_DROPPED,
+                reject_active_turn_lease=True)
+        except Exception as exc:
+            logger.warning("rewind: replace failed for %s: %s", session_id, exc)
+            return _error_response("Rewind failed; transcript was not changed", 409, code="rewind_rejected")
+        # New head = the last kept active message's row id (newest row before the rewind point).
+        new_head_id = truncated[-1].get("_row_id") if truncated else None
+        return web.json_response({
+            "object": "rewind", "session_id": resolved_id,
+            "rewound_count": len(history) - idx, "target_message_id": target,
+            "target_text": target_text, "new_head_id": new_head_id})
+
+    @_require_auth
+    async def _handle_session_approval(self, request: web.Request) -> web.Response:
+        """POST /api/sessions/{session_id}/approval — resolve a pending interactive approval.
+
+        Companion to the native session SSE's interactive-approval opt-in (Mercury's
+        approval card). The pending approval is keyed by the gateway session key (from
+        the ``X-Hermes-Session-Key`` header, falling back to the session id), NOT the
+        run_id. Body: ``{\"choice\": \"once\"|\"session\"|\"always\"|\"deny\", \"request_id\"?, \"reason\"?}``.
+        Returns the number of approvals resolved (0 if none pending)."""
+        session_id = request.match_info["session_id"]
+        _, err = await self._get_existing_session_or_404(session_id)
+        if err:
+            return err
+        gateway_session_key, key_err = self._parse_session_key_header(request)
+        if key_err is not None:
+            return key_err
+        session_key = (gateway_session_key or "").strip() or session_id or ""
+        body, err = await self._read_json_body(request)
+        if err:
+            return err
+        choice = body.get("choice") or body.get("decision")
+        if not isinstance(choice, str) or choice not in ("once", "session", "always", "deny", "approve", "reject"):
+            return _error_response(
+                "choice must be one of: once, session, always, deny, approve, reject",
+                400, code="invalid_approval_choice")
+        # Normalize the Mercury card's approve/reject verbs onto the gateway's choices.
+        choice_map = {"approve": "once", "reject": "deny"}
+        choice = choice_map.get(choice, choice)
+        request_id = body.get("request_id")
+        reason = body.get("reason")
+        # The native session-stream approval gate parks its pending under the SESSION key the
+        # tool-executor worker resolves — the QUALIFIED gateway session key (e.g.
+        # ``agent:main:api_server:dm:<session_id>``, from get_current_session_key() ->
+        # HERMES_SESSION_KEY). It is NOT the run_id: ``_run_agent._run()`` binds
+        # set_current_session_key(run_id), but ContextVars do not cross into the tool-executor
+        # worker, so the gate reads the session key instead (live diagnostic: _gateway_queues
+        # keyed `agent:main:api_server:dm:<sid>` while run_id is waiting_for_approval).
+        # Mercury sends no X-Hermes-Session-Key, so session_key above is the raw session_id,
+        # which misses the qualified key. Resolve against the *actual* _gateway_queues keys that
+        # belong to this session (producer's key, per prior-art: derive, never guess), resolved
+        # with strict request_id (session-scoped keys are shared by concurrent turns, so the id
+        # is the disambiguator). Also keep the run-scoped legs (FIFO, no request_id) and the raw
+        # session_id fallback for header-carrying clients.
+        from gateway.platforms.api_server_runs import TERMINAL_STATUSES
+        from approval.gate import resolve_gateway_approval, gateway_queue_keys
+        run_ids = []
+        for run_id, status in self._run_statuses.items():
+            if status.get("session_id") != session_id:
+                continue
+            if status.get("status") in TERMINAL_STATUSES:
+                continue
+            run_ids.append((status.get("created_at") or 0.0, run_id))
+        # Newest active run first.
+        run_ids.sort(reverse=True)
+        # (park_key, request_id_is_strict):
+        #   run-scoped leg — authoritative map, FIFO (no request_id; turn-unique key is safe).
+        run_legs = [
+            (self._run_approval_sessions.get(rid) or rid, False)
+            for _, rid in run_ids
+        ]
+        #   session-scoped legs — the producer's actual queue keys for this session (the
+        #   qualified gateway session key and the raw session_id), strict request_id per prior-art.
+        session_legs = []
+        for qk in gateway_queue_keys():
+            if qk == session_key or (session_id and qk.endswith(":dm:" + session_id)):
+                if qk not in [k for k, _ in session_legs]:
+                    session_legs.append((qk, True))
+        if session_key and not any(k == session_key for k, _ in session_legs):
+            session_legs.append((session_key, True))
+        resolve_legs = run_legs + [l for l in session_legs if not any(k == l[0] for k, _ in run_legs)]
+        try:
+            resolved = 0
+            for rkey, strict_rid in resolve_legs:
+                try:
+                    n = await asyncio.to_thread(
+                        resolve_gateway_approval, rkey, choice,
+                        resolve_all=body.get("resolve_all") is True,
+                        reason=(reason if isinstance(reason, str) and reason else None),
+                        request_id=((request_id if isinstance(request_id, str) and request_id else None)
+                                    if strict_rid else None))
+                except Exception:
+                    n = 0
+                resolved += n
+                if resolved > 0:
+                    break
+            if resolved == 0:
+                # Fail-open diagnostic: name the actual parked queue keys + notify keys +
+                # each pending entry's request_id so a hard-stop names the real park key
+                # instead of guessing (see fusion H1-H4; the run leg resolving 0 on an active
+                # waiting_for_approval run proved the park key is not run_id).
+                try:
+                    import approval.gate as _approval
+                    _qkeys = list(_approval._gateway_queues.keys())
+                    _nkeys = list(_approval._gateway_notify_cbs.keys())
+                    _qdetail = {
+                        k: [dict(e.data) for e in v] for k, v in _approval._gateway_queues.items()
+                    }
+                    logger.warning(
+                        "[api_server] session approval resolve 0: session=%s legs=%s qkeys=%s notify=%s q=%s runs=%s",
+                        session_id, resolve_legs, _qkeys, _nkeys, _qdetail,
+                        {rid: st.get("status") for rid, st in list(self._run_statuses.items())[:40]})
+                except Exception as exc2:
+                    logger.warning("[api_server] session approval resolve 0 diag failed: %r", exc2)
+        except Exception as exc:
+            logger.exception("[api_server] session approval resolve failed for %s", session_id)
+            return _error_response(_redact_api_error_text(exc), 500, code="approval_resolve_failed")
+        return web.json_response({"object": "approval", "session_id": session_id, "resolved": resolved})
+
+    @_require_auth
+    async def _handle_session_clarify(self, request: web.Request) -> web.Response:
+        """POST /api/sessions/{session_id}/clarify - resolve a pending interactive clarify.
+
+        Companion to the native session SSE's interactive-clarify opt-in (Mercury's
+        ClarifyCard). The pending clarify is keyed by the random ``clarify_id`` that the
+        SSE emitted on THIS session's stream (only the client that received it can know
+        it, so it is effectively session-scoped). Body: ``{"clarify_id": str,
+        "response": str}``. Fail-closed: returns 409 when no listener has a pending
+        clarify with that id (expired via timeout, cancelled by session teardown, or
+        already resolved)."""
+        session_id = request.match_info["session_id"]
+        _, err = await self._get_existing_session_or_404(session_id)
+        if err:
+            return err
+        body, err = await self._read_json_body(request)
+        if err:
+            return err
+        clarify_id = body.get("clarify_id")
+        response = body.get("response")
+        if not isinstance(clarify_id, str) or not clarify_id.strip():
+            return _error_response("clarify_id must be a non-empty string", 400, code="invalid_clarify_id")
+        if not isinstance(response, str):
+            return _error_response("response must be a string", 400, code="invalid_clarify_response")
+        try:
+            from approval.clarify_gateway import resolve_gateway_clarify_skip_aware
+            resolved = await asyncio.to_thread(resolve_gateway_clarify_skip_aware, clarify_id, response)
+        except Exception as exc:
+            return _error_response(_redact_api_error_text(exc), 500, code="clarify_resolve_failed")
+        if not resolved:
+            return _error_response(
+                "No pending clarify with that id on this gateway (already resolved, "
+                "cancelled, or expired)", 409, code="clarify_not_found")
+        return web.json_response({"object": "clarify", "session_id": session_id,
+                                  "clarify_id": clarify_id, "resolved": True})
 
     async def _prepare_session_chat(self, request: web.Request) -> tuple:
         """Shared prelude for /api/sessions/{id}/chat[/stream]: header/body validation, then
@@ -2793,6 +3371,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         system_prompt = body.get("system_message") or body.get("instructions")
         if system_prompt is not None and not isinstance(system_prompt, str):
             return None, _error_response("system_message must be a string", 400, code="invalid_system_message")
+        # Optional client idempotency key (Mercury mints it per send and echoes it back on
+        # the durable user row so its optimistic turn is matched by EXACT id). Validated to
+        # a safe token; absent or malformed -> None (graceful content-match fallback), never 400.
+        client_message_id = _valid_client_message_id(body.get("client_message_id"))
         runtime_request = self._effective_session_runtime_request(session=session, body=body)
         lock_error = self._runtime_lock_error(runtime_request)
         if lock_error is not None:
@@ -2829,10 +3411,21 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             requested_runtime=runtime_request.get("requested") or {},
             route_source=runtime_request.get("route_source") or "global",
             confirmed_runtime_lock=lock_active, turn_author=turn_author,
+            client_message_id=client_message_id,
             # #98619: the client addresses this session by construction — the id is in the
             # request path (/api/sessions/{session_id}/chat) — so a wake self-post lands where
             # the client will read it. The audited native-session opt-in.
             session_history_delivery="1", **agent_overrides)
+        # New-message session-turn admission: a stale pending clarify would otherwise block
+        # this session's agent thread on a prompt the user has moved past (anti-freeze).
+        # Drop any pending entry keyed to this session (bare id and :dm: variants) so the
+        # fresh turn runs instead of sitting behind the abandoned prompt; best-effort — a
+        # lock/registry hiccup must not fail the incoming message.
+        try:
+            from approval import clarify_gateway as _cmod
+            _cmod.cancel_pending_for_session(session_id)
+        except Exception:  # health: allow BLE001 -- clarify cancel is best-effort
+            logger.debug("cancel_pending_for_session failed for session %s", session_id, exc_info=True)
         return {
             "gateway_session_key": gateway_session_key, "session_id": session_id, "body": body,
             "user_message": user_message, "runtime_request": runtime_request,
@@ -2846,9 +3439,31 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             headers["X-Hermes-Session-Key"] = gateway_session_key
         return headers
 
-    def _effective_turn_runtime(self, runtime_request: dict[str, Any], result: Any, usage: Any) -> dict[str, Any]:
+    async def _effective_turn_runtime(self, runtime_request: dict[str, Any], result: Any, usage: Any, run_id: Optional[str] = None) -> dict[str, Any]:
         """Sanitized runtime metadata for a finished session-chat turn."""
         runtime = self._result_runtime(result, usage)
+        # Mercury header ring: ensure the runtime carries the model's context window
+        # so the UI can render "used / total". _run_agent's finally pops the run agent
+        # before this runs, so resolve the window from the model-metadata ladder using
+        # the requested model (the client sends it), else the gateway default model.
+        # The sanitizer below preserves these fields only when >0.
+        if not runtime.get("context_window") or runtime.get("context_window") <= 0:
+            _req = runtime_request.get("requested") or {}
+            _model = _req.get("model") or runtime.get("model")
+            if not _model:
+                try:
+                    from gateway.run import _resolve_gateway_model
+                    _model = _resolve_gateway_model() or ""
+                except Exception:
+                    _model = ""
+            if _model:
+                try:
+                    from agent.model_metadata import get_model_context_length_async
+                    _win = int(await get_model_context_length_async(_model) or 0)
+                except Exception:
+                    _win = 0
+                if _win > 0:
+                    runtime["context_window"] = _win
         return self._sanitize_runtime_metadata(
             # Same shared ladder /api/status uses. Before this was unified, the two endpoints disagreed on
             # the same page load — the sidebar strip read "running" (it probed GATEWAY_HEALTH_URL and scoped
@@ -3043,8 +3658,47 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             {"object": "hermes.session.chat.completion", "status": _response_status(result),
              "session_id": effective_session_id or session_id,
              "message": {"role": "assistant", "content": final_response}, "usage": usage,
-             "runtime": self._effective_turn_runtime(ctx["runtime_request"], result, usage)},
+             "runtime": await self._effective_turn_runtime(ctx["runtime_request"], result, usage)},
             headers=headers)
+
+    @_admit_api_agent_request
+    async def _handle_session_btw(self, request: web.Request) -> web.Response:
+        """POST /api/sessions/{session_id}/btw — a side question over the session's context,
+        answered inline: the TUI verb's machinery on the HTTP surface (never the FIFO, never the
+        transcript — ``gateway/session_tui_side.py`` ``answer_session_side_question``). One error
+        envelope: the OpenAI shape with a ``side_question_*`` code."""
+        from persistence import AuthorityRefusal
+        from gateway.session_tui_side import answer_session_side_question
+        # No session authority on this deployment is unavailability, not an unknown session.
+        authority = getattr(self.gateway_runner, "session_authority", None)
+        if authority is None:
+            return _side_question_error("No session authority on this deployment", 503,
+                                        "side_question_unavailable")
+        # Same concurrency cap the chat route answers to before doing any work.
+        limited = self._concurrency_limited_response()
+        if limited is not None:
+            return limited
+        session_id = request.match_info["session_id"]
+        # Existence is the STORE's truth, chat-route semantics (``_get_existing_session_or_404``):
+        # a store-present session that is not live is valid and takes the one-shot path.
+        _session, err = await self._get_existing_session_or_404(session_id)
+        if err is not None:
+            if err.status == 404:
+                return _side_question_error(f"Session not found: {session_id}", 404,
+                                            "side_question_unknown_session")
+            return _side_question_error("Session database unavailable", 503, "side_question_unavailable")
+        body, err = await self._read_json_body(request)
+        text = body.get("text") if not err else None
+        if err is not None or not isinstance(text, str) or not text.strip():
+            return _side_question_error("text must be a non-empty string", 400, "side_question_invalid_text")
+        try:
+            answer = await answer_session_side_question(authority, session_id, text)
+        except AuthorityRefusal as exc:  # admission closed (drain) or another pre-work refusal
+            return _side_question_error(str(exc), 503, "side_question_unavailable")
+        except Exception as exc:
+            logger.warning("Side question failed for session %s", session_id, exc_info=True)
+            return _side_question_error(f"Side question failed: {exc}", 502, "side_question_failed")
+        return web.json_response({"answer": answer, "kind": "side_question"})
 
     @_admit_api_agent_request
     async def _handle_session_chat_stream(self, request: web.Request) -> web.StreamResponse:
@@ -3066,8 +3720,16 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             model_lock=("accepted" if ctx["lock_active"] else ""))
         message_id = f"msg_{uuid.uuid4().hex}"
         run_id = f"run_{uuid.uuid4().hex}"
-        events = _SessionEventQueue(session_id, run_id)
+        events = _SessionEventQueue(session_id, run_id,
+                                    progress_bump=lambda: _api_runs._mark_run_progress(self, run_id))
         queue, _event_payload = events.queue, events.payload
+        # Mercury P3 Slice 2 — bridge this session-chat run into the shared run event
+        # channel so GET /v1/runs/{id}/events can replay + follow it. _SessionEventQueue
+        # stays the single thread-safe writer; the consuming loop below fans each frame
+        # into _RunStream (which assigns its own seq for Last-Event-ID) and mirrors the
+        # terminal sentinel, so active-run discovery sees this run as long as it lives.
+        self._run_streams[run_id] = _RunStream()
+        self._run_streams_created[run_id] = time.time()
         # Claim ownership inside the request's profile scope before any run-keyed state
         # exists, so /v1/runs/{id}* control is confined to the starting profile.
         # See #93689.
@@ -3075,8 +3737,41 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         self._set_run_status(
             run_id, "queued", session_id=session_id, model=ctx["body"].get("model", self._model_name))
 
+        # Reasoning deltas are coalesced before they reach the wire: every frame
+        # joins the replayable run stream (GET /v1/runs/{id}/events), so per-token
+        # emission would inflate replay in proportion to reasoning tokens (a
+        # 23k-token reasoning turn would otherwise become 23k frames).
+        _r_buf: list[str] = []
+        _r_lock = threading.Lock()
+        _r_t0: float | None = None
+
+        def _flush_reasoning() -> None:
+            nonlocal _r_t0
+            with _r_lock:
+                text = "".join(_r_buf)
+                _r_buf.clear()
+                _r_t0 = None
+            if text:
+                events.enqueue("tool.progress", {"message_id": message_id,
+                                                 "tool_name": "_thinking",
+                                                 "delta": text})
+
+        def _reasoning(delta: str) -> None:
+            nonlocal _r_t0
+            if not isinstance(delta, str) or not delta:
+                return
+            with _r_lock:
+                if _r_t0 is None:
+                    _r_t0 = time.monotonic()
+                _r_buf.append(delta)
+                buffered = sum(len(x) for x in _r_buf)
+                due = buffered >= 256 or (time.monotonic() - _r_t0) >= 0.25
+            if due:
+                _flush_reasoning()
+
         def _delta(delta: str) -> None:
             if delta:
+                _flush_reasoning()  # ordering barrier: reasoning precedes answer text
                 events.enqueue("assistant.delta", {"message_id": message_id, "delta": delta})
 
         def _tool_progress(event_type: str, tool_name: str | None = None, preview: str | None = None, args=None, **kwargs) -> None:
@@ -3089,6 +3784,14 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                     else event_type
                 )
                 events.enqueue(event_name, {"message_id": message_id, "tool_name": tool_name, "preview": preview, "args": args})
+            elif event_type in {"subagent.start", "subagent.complete", "subagent.progress"}:
+                # Delegation activity coalesced onto the existing tool.progress wire (Mercury
+                # already normalizes it) so a turn blocked on subagents shows "working" instead
+                # of silence. Mirrors the approval/clarify bridge; goes through events.enqueue
+                # so flush() keeps it ordered before the terminal done/None sentinel.
+                events.enqueue("tool.progress", {"message_id": message_id,
+                                                 "tool_name": "_delegation",
+                                                 "delta": f"{preview or event_type}"})
 
         def _commentary(text: str, *, already_streamed: bool = False) -> None:
             # Mid-turn assistant commentary (Codex ``phase="commentary"``, text beside tool calls)
@@ -3099,31 +3802,126 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
 
         approval_notify = self._register_session_stream_approval(run_id, events, message_id)
 
-        async def _run_and_signal() -> None:
+        # Interactive-approval opt-in (Mercury approval card): the client declares
+        # it wants dangerous commands surfaced as an approval.request on THIS stream
+        # instead of the silent unattended_mode deny. Read from the request body
+        # (interactive_approval: true) or the X-Hermes-Interactive-Approval header.
+        # Default OFF — a client that does not opt in keeps today's unattended policy.
+        _req_body = ctx.get("body") or {}
+        _interactive_approval = bool(
+            _req_body.get("interactive_approval") is True
+            or str(request.headers.get("X-Hermes-Interactive-Approval", "")).strip().lower() in ("1", "true", "yes"))
+        # Interactive-clarify opt-in (Mercury ClarifyCard): when the client declares it
+        # wants clarify questions surfaced on this stream (interactive_clarify: true or
+        # the X-Hermes-Interactive-Clarify header), bridge each gateway clarify.request
+        # onto this run's SSE so Mercury renders a ClarifyCard and the user can answer it
+        # via POST /api/sessions/{id}/clarify. Default OFF: an opted-out client keeps the
+        # current silent behaviour (the question waits out clarify_timeout).
+        _interactive_clarify = bool(
+            _req_body.get("interactive_clarify") is True
+            or str(request.headers.get("X-Hermes-Interactive-Clarify", "")).strip().lower() in ("1", "true", "yes"))
+        _clarify_notify = self._register_session_stream_clarify(
+            run_id, events, message_id) if _interactive_clarify else None
+
+        def _approval_notify(approval_data: dict) -> None:
+            """Bridge a gateway approval.request from the agent executor thread onto
+            this run's SSE, mirroring api_server_runs._make_approval_notify: redact the
+            flagged command, stamp choices, and thread-safely enqueue via
+            _SessionEventQueue.enqueue (which hops onto the owning loop from any thread)."""
             try:
+                _event = dict(approval_data or {})
+                if "command" in _event:
+                    from gateway.run import _redact_approval_command
+                    _event["command"] = _redact_approval_command(_event.get("command"))
+                _event["choices"] = _approval_event_choices(
+                    smart_denied=bool(_event.get("smart_denied")),
+                    allow_session=_event.get("allow_session") is not False,
+                    allow_permanent=_event.get("allow_permanent") is not False)
+                _event["run_id"] = run_id
+                _event["message_id"] = message_id
+                _event["request_id"] = _event.get("request_id") or approval_data.get("request_id")
+                events.enqueue("approval.request", _event)
+                self._set_run_status(run_id, "waiting_for_approval", last_event="approval.request", approval=_event)
+            except Exception:
+                logger.exception("[api_server] approval-notify bridge failed")
+
+        async def _run_and_signal() -> None:
+            # Interactive-approval opt-in (Mercury approval card): when the client
+            # declared X-Hermes-Interactive-Approval, bind the opt-in CONTEXTVAR for
+            # this run's context. This makes _is_gateway_approval_context() return
+            # True for this api_server run even though api_server is normally in the
+            # unattended bucket (so dangerous commands prompt the human instead of the
+            # silent unattended_mode deny). Bind BEFORE run_conversation so the tool
+            # executor's approval gate sees it if it runs in this task's context; a
+            # worker-thread gate that can't see the contextvar is documented in HANDOFF
+            # as the residual risk (the notify below is the thread-safe delivery path).
+            _optin_token = None
+            _notify_key = None
+            try:
+                if _interactive_approval:
+                    from approval.context import set_api_interactive_approval
+                    _optin_token = set_api_interactive_approval(True)
+                    try:
+                        from approval.gate import register_gateway_notify
+                        _notify_key = gateway_session_key or session_id or ""
+                        if _notify_key:
+                            register_gateway_notify(_notify_key, _approval_notify)
+                    except Exception:
+                        pass  # notify registration is best-effort; approve route still works
                 await queue.put(_event_payload("run.started", {
                     "user_message": {"role": "user", "content": user_message},
                     "runtime": runtime_meta}))
                 self._set_run_status(run_id, "running", last_event="run.started")
                 await queue.put(_event_payload("message.started", {"message": {"id": message_id, "role": "assistant"}}))
                 history = await self._conversation_history_for_session(session_id)
+                # Reasoning is emitted only when this surface's display gate says
+                # so. display.show_reasoning is the sole authority (regression
+                # #121524 keeps it independent of display.tool_progress); the
+                # fallback is False so an unconfigured gateway is unchanged.
+                try:
+                    from hermes_cli.config import load_config as _load_cfg_display
+                    _show_reasoning = resolve_display_setting(
+                        _load_cfg_display(), "api_server", "show_reasoning", False)
+                except Exception:
+                    _show_reasoning = False
+                _reasoning_kw = {"reasoning_callback": _reasoning} if _show_reasoning else {}
                 result, usage = await self._run_agent(
                     conversation_history=history, stream_delta_callback=_delta,
                     tool_progress_callback=_tool_progress, interim_assistant_callback=_commentary,
                     active_run_id=run_id, approval_notify_callback=approval_notify,
-                    approval_session_key=run_id, **ctx["run_kwargs"])
+                    approval_session_key=run_id, clarify_notify_callback=_clarify_notify,
+                    **_reasoning_kw,
+                    **ctx["run_kwargs"])
                 await events.flush()
                 is_dict = isinstance(result, dict)
                 final_response = _resolve_media_to_data_urls(result.get("final_response", "") if is_dict else "")
                 effective_session_id = result.get("session_id", session_id) if is_dict else session_id
                 turn_messages = self._turn_transcript_messages(history, user_message, result) if is_dict else []
-                effective_runtime = self._effective_turn_runtime(runtime_request, result, usage)
+                effective_runtime = await self._effective_turn_runtime(runtime_request, result, usage, run_id=run_id)
                 # Terminal status and flags come from the result (interrupted -> cancelled,
                 # unfinished -> failed); a late steer rides along as ``pending_steer`` for replay.
                 status, fields = _api_runs.terminal_run_status(result if is_dict else {})
+                _flush_reasoning()  # no reasoning may land after the terminal frame
                 await queue.put(_event_payload("assistant.completed", {
                     "session_id": effective_session_id, "message_id": message_id,
                     "content": final_response, **fields, "runtime": effective_runtime}))
+                # Surface a "context was compressed" notice when this turn's transcript
+                # was compacted (mid-turn rotation or in-place compaction). result["_compressed"]
+                # is set authoritatively in _finish_turn_result. Transient event: Mercury renders
+                # it as a notice in this turn; existing clients ignore unknown event types.
+                if is_dict and result.get("_compressed"):
+                    try:
+                        await queue.put(_event_payload("notice", {
+                            "display_kind": "compression",
+                            "message_id": message_id,
+                            "notice": "Context was compressed to keep things fast."}))
+                    except Exception:
+                        logger.exception("[api_server] compression-notice emit failed")
+                # A steer accepted after the final reply lands in result["pending_steer"]; surface
+                # it so clients can replay it rather than lose it.
+                pending_steer = result.get("pending_steer") if is_dict else None
+                if pending_steer:
+                    fields["pending_steer"] = pending_steer
                 await queue.put(_event_payload(f"run.{status}", {
                     "session_id": effective_session_id, "message_id": message_id, **fields,
                     "messages": turn_messages, "usage": usage, "runtime": effective_runtime}))
@@ -3142,12 +3940,64 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                     run_id, "failed", error=_redact_api_error_text(exc), last_event="run.failed")
                 await queue.put(_event_payload("error", {"message": _redact_api_error_text(exc)}))
             finally:
+                # Unwrap the interactive-approval opt-in + notify so a concurrent
+                # run (or a later non-opted run) never inherits this context.
+                if _optin_token is not None:
+                    try:
+                        from approval.context import reset_api_interactive_approval
+                        reset_api_interactive_approval(_optin_token)
+                    except Exception:
+                        pass
+                if _notify_key:
+                    try:
+                        from approval.gate import unregister_gateway_notify
+                        unregister_gateway_notify(_notify_key)
+                    except Exception:
+                        pass
                 self._active_run_agents.pop(run_id, None)
                 self._run_approval_sessions.pop(run_id, None)
-                self._release_run_owner_if_forgotten(run_id)
+                # P3 Slice 2 bridge: the run's event channel lives only for the
+                # IN-PROGRESS window. It is dropped by _pump_run_events AFTER the terminal
+                # sentinel has been mirrored (dropping it here, before the pump had read the
+                # terminal frames, left attached subscribers with keepalives forever).
                 await events.flush()
                 await queue.put(_event_payload("done", {}))
                 await queue.put(None)
+
+        # Single reader of the run's event queue. It fans every frame out to (a) the replayable run
+        # stream (GET /v1/runs/{id}/events) and (b) this POST response via ``viewer_q``. It must NOT
+        # live in the POST response loop below: on a clean client disconnect that loop exits while the
+        # run keeps going by design, and a reconnecting device would then replay only the frames up to
+        # the drop. The terminal sentinel is mirrored BEFORE the run stream is released, so attached
+        # subscribers get a clean ``: stream closed`` instead of keepalives forever.
+        viewer_q: asyncio.Queue = asyncio.Queue()
+        viewer = {"alive": True}
+
+        async def _pump_run_events() -> None:
+            try:
+                while True:
+                    item = await queue.get()
+                    mirror = self._run_streams.get(run_id)
+                    if item is None:
+                        if mirror is not None:
+                            mirror.put_nowait(None)
+                        if viewer["alive"]:
+                            viewer_q.put_nowait(None)
+                        return
+                    name, payload = item
+                    if mirror is not None:
+                        mirror.put_nowait({"event": name, "run_id": run_id,
+                                           "timestamp": time.time(), **payload})
+                    if viewer["alive"]:
+                        viewer_q.put_nowait(item)
+            finally:
+                # Release the transport so ownership drops at terminal, as before (completed-run
+                # catch-up is served by refreshLive()/transcript, not this stream).
+                self._run_streams.pop(run_id, None)
+                self._run_streams_created.pop(run_id, None)
+                self._release_run_owner_if_forgotten(run_id)
+
+        self._track_background_task(asyncio.create_task(_pump_run_events()))
 
         # NOT in _active_run_tasks: _run_agent already counts this turn for the shutdown drain.
         task = asyncio.create_task(_run_and_signal())
@@ -3156,25 +4006,44 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         try:
             while True:
                 try:
-                    item = await asyncio.wait_for(queue.get(), timeout=CHAT_COMPLETIONS_SSE_KEEPALIVE_SECONDS)
+                    item = await asyncio.wait_for(viewer_q.get(), timeout=CHAT_COMPLETIONS_SSE_KEEPALIVE_SECONDS)
                 except TimeoutError:
                     await response.write(b": keepalive\n\n")
                     continue
                 if item is None:
-                    break
+                    break  # terminal sentinel (already mirrored into the run stream by the pump)
                 name, payload = item
                 await response.write(_sse_frame(payload, event=name, ensure_ascii=False))
         except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
+            # Slice 3: a CLEAN client disconnect no longer interrupts the run. The
+            # turn keeps running in the background (like the subagent/clarify case)
+            # so a second device can attach and catch up (P3 mid-run mirror), and a
+            # transient network blip no longer aborts a good turn. Explicit abort is
+            # POST /v1/runs/{id}/stop (Mercury's Stop calls it).
             await self._drain_session_stream_task_on_disconnect(
-                run_id, task, interrupt_message="SSE client disconnected", shield_wait=False)
-            logger.info("Session SSE client disconnected; interrupted live run %s", run_id)
+                run_id, task, interrupt_message="SSE client disconnected",
+                shield_wait=False, keep_running=True)
+            logger.info("Session SSE client disconnected; run %s continues in background", run_id)
         except asyncio.CancelledError:
+            # aiohttp cancels the handler when the client goes away while the handler is idle between
+            # frames (a backgrounded phone, a dropped link): that is the SAME clean disconnect as the
+            # write error above, so the run must keep going and a reconnecting device catches up via
+            # /v1/runs/{id}/events. Only a cancel with the transport still open (server shutdown)
+            # keeps the interrupting drain.
+            transport = getattr(request, "transport", None)
+            client_gone = transport is None or transport.is_closing()
             await self._drain_session_stream_task_on_disconnect(
-                run_id, task, interrupt_message="SSE task cancelled", shield_wait=True)
-            logger.info("Session SSE task cancelled; drained live run %s", run_id)
+                run_id, task, interrupt_message="SSE task cancelled", shield_wait=True,
+                keep_running=client_gone)
+            if client_gone:
+                logger.info("Session SSE client disconnected (handler cancelled); run %s continues in background", run_id)
+            else:
+                logger.info("Session SSE task cancelled; drained live run %s", run_id)
             raise
         except Exception as exc:
             logger.debug("[api_server] session SSE stream error: %s", exc)
+        finally:
+            viewer["alive"] = False  # the pump keeps mirroring into the run stream regardless
         return response
 
     def _register_session_stream_approval(self, run_id: str, events: _SessionEventQueue, message_id: str):
@@ -3189,10 +4058,37 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             events.enqueue("approval.request", event)  # executor thread -> loop hop inside
         return _approval_notify
 
+    def _register_session_stream_clarify(self, run_id: str, events: _SessionEventQueue, message_id: str):
+        """Route a session-stream turn's interactive clarify questions onto its SSE queue
+        (Mercury ClarifyCard). Mirrors _register_session_stream_approval; the enqueued
+        payload MUST carry the pending control's id as ``clarify_id`` — the wire key the
+        client POSTs back to resolve it via POST /api/sessions/{id}/clarify."""
+        def _clarify_notify(clarify_data: dict[str, Any]) -> None:
+            event = dict(clarify_data or {})
+            event["run_id"] = run_id
+            event["message_id"] = message_id
+            event["clarify_id"] = event.get("clarify_id") or event.get("prompt_id") or ""
+            events.enqueue("clarify.request", event)  # executor thread -> loop hop inside
+        return _clarify_notify
+
     async def _drain_session_stream_task_on_disconnect(
-        self, run_id: str, task: asyncio.Task, *, interrupt_message: str, shield_wait: bool
+        self, run_id: str, task: asyncio.Task, *, interrupt_message: str, shield_wait: bool,
+        keep_running: bool = False,
     ) -> None:
-        """Preserve live run control refs until the executor-backed turn actually exits."""
+        """Preserve live run control refs until the executor-backed turn actually exits.
+
+        ``keep_running=True`` (clean client disconnect): do NOT interrupt the run and do
+        NOT wait on it here — it finishes in the background (already tracked for the
+        shutdown drain) so a reconnecting device can catch up via /v1/runs/{id}/events.
+        Explicit abort is POST /v1/runs/{id}/stop. ``keep_running=False`` keeps the
+        original behavior (interrupt unless subagents/clarify are active, then drain)."""
+        if keep_running:
+            # Clean client disconnect: leave the run alone. This must come BEFORE the "no agent
+            # registered" check below: the session-authority path (run_api_turn) never registers its
+            # agent in _active_run_agents, so an absent agent does not mean "not started", and
+            # cancelling the run's stream task here ended the replayable stream early (the turn itself
+            # kept going and saved its reply, but a reconnecting device saw the stream just stop).
+            return
         agent = self._active_run_agents.get(run_id)
         if agent is None:
             if not task.done():
@@ -3200,8 +4096,23 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 with suppress(Exception):
                     await task
             return
-        with suppress(Exception):
-            agent.interrupt(interrupt_message)
+        # Mirror the inbound-path guard (run_busy.py): don't interrupt a turn that is still
+        # driving active subagents just because the client's SSE stream dropped. The run is
+        # tracked in _active_run_agents and keeps running in the background, so it does not
+        # need a live client to listen. Also don't interrupt while the session has a pending
+        # clarify: a refresh/re-open would otherwise cancel the live question within ~1s, so
+        # the reconnect path (Mercury pending-controls poll) has nothing left to re-show.
+        pending_control = False
+        sess_id = (self._run_statuses.get(run_id) or {}).get("session_id")
+        if sess_id:
+            try:
+                from approval import clarify_gateway as _cmod
+                pending_control = _cmod.has_pending(sess_id)
+            except Exception:
+                pending_control = False
+        if not _agent_has_active_subagents(agent) and not pending_control:
+            with suppress(Exception):
+                agent.interrupt(interrupt_message)
         if not task.done():
             with suppress(Exception):
                 await (asyncio.shield(task) if shield_wait else task)
@@ -3557,6 +4468,35 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         if requested_runtime:
             model, provider = self._requested_ids(requested_runtime)
             runtime["requested"] = {"provider": provider, "model": model}
+        # Context-usage for Mercury's header ring: forward the model's context
+        # window and the compressor threshold so the frontend can show
+        # used/window (% full) and when compression is imminent. Both come from
+        # the agent's context_compressor (context_length is the CURRENT model's
+        # window, threshold_tokens is where the agent compresses). Input/used is
+        # already carried via usage.input_tokens (session_prompt_tokens).
+        _cc = getattr(agent, "context_compressor", None) or None
+        _ctx_len = getattr(_cc, "context_length", 0) or 0
+        if not isinstance(_ctx_len, (int, float)) or _ctx_len <= 0:
+            # The compressor length is 0 when the agent ran without a resolved model
+            # (agent.model empty). Fall back to the model-metadata ladder so a gated
+            # session still surfaces a window on usage.runtime -- Mercury prefers that
+            # dict (u.runtime ?? ev.runtime) and reads context_window from it.
+            _m = ((requested_runtime or {}).get("model") or (route or {}).get("model")
+                  or runtime.get("model") or getattr(agent, "model", "") or "")
+            if not _m:
+                try:
+                    from gateway.run import _resolve_gateway_model
+                    _m = _resolve_gateway_model() or ""
+                except Exception:
+                    _m = ""
+            if _m:
+                try:
+                    from agent.model_metadata import get_model_context_length
+                    _ctx_len = int(get_model_context_length(_m) or 0)
+                except Exception:
+                    _ctx_len = 0
+        runtime["context_window"] = _ctx_len if isinstance(_ctx_len, (int, float)) and _ctx_len > 0 else 0
+        runtime["compressor_threshold_tokens"] = getattr(_cc, "threshold_tokens", 0) or 0
         runtime["route_source"] = route_source or runtime.get("route_source") or "global"
         return self._sanitize_runtime_metadata(
             runtime=runtime, requested_runtime=requested_runtime or None, route_source=route_source or "global",
@@ -3566,6 +4506,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         self, agent: Any, result: Any, session_id: Optional[str], *, route, requested_runtime, route_source,
         confirmed_runtime_lock: bool) -> tuple:
         """Attach usage, effective session id, ``_compressed`` and runtime metadata to a finished turn."""
+        # context_used is intentionally NOT derived here: it would couple the occupancy
+        # gauge to the cumulative billing sum -- the persist site sources CURRENT occupancy
+        # from get_authoritative_occupancy(agent) instead (compressor last_prompt_tokens,
+        # never session_prompt_tokens / input_tokens).
         usage = {"input_tokens": getattr(agent, "session_prompt_tokens", 0) or 0,
                  "output_tokens": getattr(agent, "session_completion_tokens", 0) or 0,
                  "total_tokens": getattr(agent, "session_total_tokens", 0) or 0}
@@ -3579,13 +4523,12 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         _session_rotated = isinstance(_eff_sid, str) and isinstance(session_id, str) and _eff_sid != session_id
         if getattr(agent, "_last_compaction_in_place", False) or _session_rotated:
             result["_compressed"] = True
-        if requested_runtime or route or confirmed_runtime_lock or (route_source and route_source != "global"):
-            runtime = self._turn_runtime_metadata(
-                agent, route=route, requested_runtime=requested_runtime,
-                route_source=route_source, confirmed_runtime_lock=confirmed_runtime_lock)
-            if isinstance(result, dict):
-                result["runtime"] = runtime
-            usage["runtime"] = runtime
+        runtime = self._turn_runtime_metadata(
+            agent, route=route, requested_runtime=requested_runtime,
+            route_source=route_source, confirmed_runtime_lock=confirmed_runtime_lock)
+        if isinstance(result, dict):
+            result["runtime"] = runtime
+        usage["runtime"] = runtime
         return result, usage
 
     async def _run_agent(
@@ -3601,9 +4544,12 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         confirmed_runtime_lock: bool = False, bind_declared_conversation: bool = False,
         request_id: Optional[str] = None, history_from_session: bool = False, run_owner_scope=None,
         session_history_delivery: str = "", turn_author: Optional[dict[str, Any]] = None,
+        client_message_id: Optional[str] = None,
         relay_metadata: Optional[dict[str, Any]] = None, notification_category: str = "result",
+        notification_display_kind: str = "",
         resume_unanswered_turn: bool = False, approval_notify_callback=None,
-        approval_session_key: Optional[str] = None, walked_from: Optional[str] = None) -> tuple:
+        approval_session_key: Optional[str] = None, clarify_notify_callback=None,
+        walked_from: Optional[str] = None) -> tuple:
         """Create an agent and run one turn in a thread executor -> ``(result, usage)``.
         ``approval_notify_callback`` (with ``approval_session_key``) routes dangerous-command
         approval requests to the caller's stream, keyed like ``/v1/runs`` approvals (#51871).
@@ -3633,10 +4579,20 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 bind_declared_conversation=bind_declared_conversation, request_id=request_id, run_owner_scope=run_owner_scope,
                 history_from_session=history_from_session, session_history_delivery=session_history_delivery,
                 turn_author=turn_author, resume_unanswered_turn=resume_unanswered_turn, relay_metadata=relay_metadata,
-                approval_notify_callback=approval_notify_callback, approval_session_key=approval_session_key)
+                client_message_id=client_message_id,
+                notification_display_kind=notification_display_kind,
+                approval_notify_callback=approval_notify_callback, approval_session_key=approval_session_key,
+                clarify_notify_callback=clarify_notify_callback)
         loop = asyncio.get_running_loop()
         # ContextVars do not follow run_in_executor threads: capture here, re-enter in _run().
         request_profile = _api_request_profile.get()
+        # The api-interactive-approval opt-in (Mercury's ApprovalCard) is bound on the loop
+        # thread in _run_and_signal(); it must be re-entered in the _run() executor worker
+        # because the approval gate (check_*_guards -> _human_decision) runs there and reads
+        # _is_api_interactive_approval_opted_in(). Without this the smart-auto-approve skip
+        # never fires and the human card is bypassed (see #approval-card-thread).
+        from approval.context import _is_api_interactive_approval_opted_in
+        request_interactive_approval = _is_api_interactive_approval_opted_in()
 
         def _run():
             from gateway.session_context import clear_session_vars
@@ -3695,6 +4651,33 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                     )
                     if relay_metadata:
                         conversation_kwargs["relay_metadata"] = relay_metadata
+                    # S3 Continue=Resume: a "continue" after an interrupted tool round rehydrates the
+                    # persisted checkpoint as a scripted prelude, so the SAME pending tool call(s) are
+                    # RE-RUN (not re-asked) before the model continues — the LangGraph-checkpointer /
+                    # CopilotKit useInterrupt model, reproduced here. Best-effort and fail-safe: no
+                    # checkpoint (or a non-continue message) degrades to a plain follow-up turn.
+                    _s3_resumed = False
+                    if isinstance(user_message, str):
+                        from agent.stopwords import is_continue_word
+                        if is_continue_word(user_message):
+                            session_key = gateway_session_key or session_id or ""
+                            _root = getattr(self, "gateway_runner", None)
+                            _store = getattr(_root, "session_store", None) if _root is not None else None
+                            _get = getattr(_store, "get_resume_checkpoint", None) if _store is not None else None
+                            if callable(_get):
+                                try:
+                                    _checkpoint = _get(session_key)
+                                except Exception:
+                                    _checkpoint = None
+                                if _checkpoint:
+                                    from agent.resume_prelude import build_resume_prelude
+                                    try:
+                                        _prelude = build_resume_prelude(_checkpoint)
+                                    except Exception:
+                                        _prelude = None
+                                    if _prelude is not None:
+                                        conversation_kwargs["prelude"] = _prelude
+                                        _s3_resumed = True
                     approval_token = None
                     if approval_notify_callback is not None and approval_session_key:
                         # Same machinery as /v1/runs (_run_agent_sync): the contextvar scopes
@@ -3703,18 +4686,89 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                         from approval.context import set_current_session_key
                         approval_token = set_current_session_key(approval_session_key)
                         register_gateway_notify(approval_session_key, approval_notify_callback)
+                    optin_token = None
+                    if request_interactive_approval:
+                        from approval.context import set_api_interactive_approval
+                        optin_token = set_api_interactive_approval(True)
                     try:
-                        with notification_turn(agent, muted=muted, session_id=session_id or ""):
+                        with notification_turn(agent, muted=muted, session_id=session_id or "",
+                                display_kind=notification_display_kind):
                             result = agent.run_conversation(**conversation_kwargs)
                     finally:
+                        if optin_token is not None:
+                            from approval.context import reset_api_interactive_approval
+                            with suppress(Exception):
+                                reset_api_interactive_approval(optin_token)
                         if approval_token is not None:
                             from approval.context import reset_current_session_key
                             _api_runs._unregister_approval_notify(approval_session_key)
                             with suppress(Exception):
                                 reset_current_session_key(approval_token)
+                    # S3 Continue=Resume (write side): now that run_conversation has returned, the
+                    # interrupted tool loop has STAMPED the pending tool calls onto the agent — the
+                    # only moment they exist. Persist a durable, session-keyed checkpoint so a later
+                    # "continue" rehydrates and RE-RUNS the same tool call(s) (LangGraph-checkpointer
+                    # analog). Use the SAME session_key the continue path reads (gateway_session_key
+                    # or session_id) and consume the one-shot stamp. Best-effort: any failure just
+                    # drops the resume -> "continue" degrades to a normal turn.
+                    _maybe_s3 = getattr(agent, "_s3_pending_resume_checkpoint", None)
+                    if _maybe_s3 and not _s3_resumed:
+                        from gateway.session_authority import _persist_resume_checkpoint_on_interrupt
+                        _skey3 = gateway_session_key or session_id or ""
+                        _rroot3 = getattr(self, "gateway_runner", None)
+                        _sstore3 = getattr(_rroot3, "session_store", None) if _rroot3 is not None else None
+                        if _sstore3 is not None:
+                            try:
+                                _persist_resume_checkpoint_on_interrupt(_sstore3, agent, _skey3)
+                            except Exception:
+                                pass
+                    # S3: clear the consumed resume checkpoint once the re-run turn has actually run
+                    # (whether it succeeded or the re-run itself was interrupted), so a later "continue"
+                    # with nothing pending degrades to a normal turn (no stale/false "resumed").
+                    if _s3_resumed:
+                        try:
+                            _croot = getattr(self, "gateway_runner", None)
+                            _cstore = getattr(_croot, "session_store", None) if _croot is not None else None
+                            _cclear = getattr(_cstore, "clear_resume_checkpoint", None) if _cstore is not None else None
+                            if callable(_cclear):
+                                _cclear(session_key)
+                        except Exception:
+                            pass  # best-effort: a stale checkpoint self-heals via honest no-pending handling
+                    if isinstance(result, dict) and _s3_resumed:
+                        # Honest state end-to-end: the terminal result advertises that this turn was a
+                        # checkpoint resume (not a fresh turn) so the UI can render it distinctly.
+                        result["resumed_from_checkpoint"] = True
                     result, usage = self._finish_turn_result(
                         agent, result, session_id, route=route, requested_runtime=requested_runtime,
                         route_source=route_source, confirmed_runtime_lock=confirmed_runtime_lock)
+                    # Persist the last-known CURRENT context snapshot so clients can hydrate a
+                    # used/window gauge on session load without a live turn. Occupancy is sourced
+                    # from the authoritative compressor (get_authoritative_occupancy -> last_prompt_tokens,
+                    # clamped to the window), never the cumulative billing sum
+                    # (session_prompt_tokens / input_tokens) that reads false >100% on long sessions
+                    # or a frozen 0% occupancy. Best-effort: a metadata write must never break the turn.
+                    try:
+                        from agent.context_breakdown import get_authoritative_occupancy
+                        _occ = get_authoritative_occupancy(agent) or {}
+                        _ctx_used = _occ.get("context_used")
+                        _ctx_win = int(_occ.get("context_max") or 0)
+                        _ctx_model = getattr(agent, "model", None) or session_model or ""
+                        if _ctx_win <= 0 and _ctx_model:
+                            from agent.model_metadata import get_model_context_length
+                            _ctx_win = int(get_model_context_length(_ctx_model) or 0)
+                        _ctx_sid = getattr(agent, "session_id", None) or session_id
+                        # Empty occupancy or no window -> omit entirely (never write used=0).
+                        if _ctx_used and _ctx_sid and _ctx_win > 0:
+                            _ctx_store = self._store_beside(self._ensure_store())
+                            _ctx_update = getattr(getattr(_ctx_store, "sessions", None), "update_context_usage", None)
+                            if _ctx_update is not None:
+                                _ctx_update(
+                                    _ctx_sid,
+                                    {"used": int(_ctx_used), "window": _ctx_win,
+                                     "model": _ctx_model, "updated_at": time.time()},
+                                )
+                    except Exception:
+                        logger.debug("context_usage persist skipped", exc_info=True)
                     if muted and isinstance(result, dict):
                         # Project presentation only after finishing the source outcome. Keep
                         # the agent's result, transcript, failure flags and usage intact.
@@ -3774,6 +4828,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
 
     _RUN_STREAM_TTL = 300  # seconds before orphaned runs are swept
     _RUN_STATUS_TTL = 3600  # seconds to retain terminal run status for polling
+    _RUN_ORPHAN_STALL_TTL = 3600  # seconds of no run progress before a non-terminal run is reaped as orphaned
 
     def _set_run_status(self, run_id: str, status: str, **fields: Any) -> dict[str, Any]:
         return _api_runs._set_run_status(self, run_id, status, **fields)
@@ -3898,7 +4953,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         try:
             from gateway.platforms.api_server_config_guard import config_unavailable_middleware
             mws = [mw for mw in (  # the config guard outermost: entering a profile scope reads config
-                config_unavailable_middleware, self._make_profile_prefix_middleware(), cors_middleware,
+                config_unavailable_middleware, self._make_surface_middleware(),
+                self._make_profile_prefix_middleware(), cors_middleware,
                 body_limit_middleware, security_headers_middleware) if mw is not None]
             self._app = web.Application(middlewares=mws, client_max_size=MAX_REQUEST_BYTES)
             assert self._app is not None
@@ -3907,9 +4963,6 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             for method, path, handler in self._http_route_table():
                 self._app.router.add_route(method, path, handler)
                 self._app.router.add_route(method, f"/p/{{profile}}{path}", handler)
-            # Registered LAST so every native mirror above wins: anything else under /p/<profile>/ is a
-            # secondary profile's inbound-port platform (Twilio, LINE, Teams, ...) served on this listener.
-            self._app.router.add_route("*", "/p/{profile}/{tail:.*}", self._handle_profile_ingress)
             # After native routes: Relay bootstrap shims feature-detect on this key and must
             # no-op rather than shadow the native session-control handlers.
             self._app["api_server_adapter"] = self
@@ -3935,6 +4988,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
 
             # Plugin-registered native handlers, wired before AppRunner.setup() freezes the router.
             self._wire_plugin_handlers(self._app)
+            # Registered LAST (after native routes AND plugin handlers, so their /p/<profile>/ mirrors win):
+            # anything else under /p/<profile>/ is a secondary profile's inbound-port platform (Twilio,
+            # LINE, Teams, ...) served on this listener.
+            self._app.router.add_route("*", "/p/{profile}/{tail:.*}", self._handle_profile_ingress)
             self._runner = web.AppRunner(self._app)
             await self._runner.setup()
 # Bind directly instead of probing 127.0.0.1 first — the old single-family pre-probe raced the
@@ -3944,17 +5001,36 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             try:
                 # aiohttp registers a site with its runner before binding, so a failed start leaves the
                 # site registered: rebuild the runner per attempt rather than reach into its internals.
-                for attempt in range(_BIND_ATTEMPTS):
+                # Retry across a monotonic deadline spanning the predecessor's TIME_WAIT window (#10297)
+                # instead of a fixed attempt count — a single stale TIME_WAIT socket can hold the port for
+                # up to ~60s after a restart.
+                deadline = time.monotonic() + _BIND_DEADLINE_SECONDS
+                attempt = 0
+                self._site = None
+                last_busy: Optional[OSError] = None
+                while time.monotonic() < deadline:
+                    attempt += 1
                     try:
                         self._site = await start_tcp_site(self._runner, self._host, self._port, log_tag=self.name)
                         break
                     except OSError as exc:
-                        if exc.errno != errno.EADDRINUSE or attempt == _BIND_ATTEMPTS - 1:
+                        last_busy = exc
+                        if exc.errno != errno.EADDRINUSE:
+                            # Any non-port-conflict bind error (EACCES, EADDRNOTAVAIL, EINVAL, ...) is a
+                            # permanent misconfiguration — raise immediately, never retry.
+                            raise
+                        # Port still in TIME_WAIT/in use: give the predecessor a moment to release it, then
+                        # rebuild the runner (aiohttp registered the failed site with this runner already).
+                        if time.monotonic() >= deadline:
                             raise
                         await self._runner.cleanup()
                         self._runner = web.AppRunner(self._app)
                         await self._runner.setup()
-                        await asyncio.sleep(0.2 * (attempt + 1))
+                        await asyncio.sleep(0.2 * attempt)
+                if self._site is None:
+                    # The last retry's backoff crossed the deadline: the loop ended without a bound site.
+                    # Never fall through as if bound (connect() would report a listener that does not exist).
+                    raise last_busy if last_busy is not None else OSError(errno.EADDRINUSE, "bind deadline elapsed")
             except OSError as exc:
                 await self._runner.cleanup()
                 self._runner = None
@@ -3973,6 +5049,15 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                         f"Port {self._port} already in use. Set "
                         f"platforms.api_server.port in config.yaml to a "
                         f"different value, then `/platforms resume api_server`.",
+                        retryable=False)
+                else:
+                    # Any other bind OSError (EACCES, EADDRNOTAVAIL, EINVAL, ...) is likewise a
+                    # permanent misconfiguration, not a transient blip — routing it through a bare
+                    # ``return False`` would have the reconnect watcher retry forever and leak a
+                    # ResponseStore fd pair each time (the #52132 pattern). Fail fast, non-retryable.
+                    self._set_fatal_error(
+                        "api_server_bind_failed",
+                        f"Could not bind {self._host}:{self._port}: {exc}",
                         retryable=False)
                 logger.error(
                     "[%s] Could not bind %s:%d: %s. Set a different port in "

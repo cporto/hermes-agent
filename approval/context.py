@@ -59,6 +59,27 @@ def _is_interactive_cli() -> bool:
     return is_truthy_value(ctx_val) if ctx_val is not None else env_var_enabled("HERMES_INTERACTIVE")
 
 
+# Opt-in for a client that has a human answering approval cards (Mercury). api_server is
+# otherwise an unattended platform. Per context, default off.
+_api_interactive_approval_ctx: contextvars.ContextVar[str | None] = _ctx("api_interactive_approval", None)
+
+
+def set_api_interactive_approval(active: bool) -> contextvars.Token:
+    """Opt this run into interactive gateway approval; returns a Token for reset."""
+    return _api_interactive_approval_ctx.set("1" if active else "")
+
+
+def reset_api_interactive_approval(token: contextvars.Token) -> None:
+    """Restore the prior value from :func:`set_api_interactive_approval`."""
+    _api_interactive_approval_ctx.reset(token)
+
+
+def _is_api_interactive_approval_opted_in() -> bool:
+    """True when the current context explicitly opted into the approval card."""
+    ctx_val = _api_interactive_approval_ctx.get()
+    return is_truthy_value(ctx_val) if ctx_val is not None else False
+
+
 def _fire_approval_hook(hook_name: str, **kwargs) -> None:
     """Invoke a plugin lifecycle hook (pre_approval_request / post_approval_response).
 
@@ -294,7 +315,12 @@ def _is_gateway_approval_context() -> bool:
     human who can resolve it (#37284, 87509). Their dangerous-command handling is governed by
     ``approvals.unattended_mode`` config (default deny), mirroring cron.
     """
-    if _is_cron_approval_context() or _is_unattended_platform_approval_context():
+    if _is_cron_approval_context():
+        return False
+    # An opted-in api_server run has a human on the other end: check before the unattended bucket.
+    if _is_api_interactive_approval_opted_in():
+        return True
+    if _is_unattended_platform_approval_context():
         return False
     return env_var_enabled("HERMES_GATEWAY_SESSION") or bool(_get_session_platform())
 

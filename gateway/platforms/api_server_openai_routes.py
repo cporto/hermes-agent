@@ -963,6 +963,8 @@ class OpenAICompatRoutesMixin:
         # above still applies; it grants no internal ingress or control authority.
         if provided_session_id and body.get("hermes_notification_category") == "diagnostic":
             run_kwargs["notification_category"] = "diagnostic"
+        if provided_session_id and body.get("hermes_display_kind") == "internal_notification":
+            run_kwargs["notification_display_kind"] = "internal_notification"
         if stream:
             _stream_q = ThreadSafeAsyncQueue()
             # tool_call_ids with an emitted "running": a "completed" without one (internal/
@@ -1012,7 +1014,7 @@ class OpenAICompatRoutesMixin:
         outcome, err = await self._run_idempotent(
             request, body, _compute_completion, log_label="chat completions",
             fingerprint_keys=["model", "provider", "model_options", "messages", "tools", "tool_choice", "stream",
-                              "hermes_notification_category"],
+                              "hermes_notification_category", "hermes_display_kind"],
             route="chat_completions",
         )
         if err is not None:
@@ -1162,7 +1164,7 @@ class OpenAICompatRoutesMixin:
         disconnect the agent is interrupted (stops LLM calls), then its task wrapper cancelled."""
         from gateway.platforms.api_server import (
             _abandon_agent_task, _chat_usage_payload, _redact_api_error_text, _resolve_media_to_data_urls,
-            _sse_frame)
+            _sse_frame, _MediaStreamBuffer)
         response = await self._prepare_sse_response(request, session_id, gateway_session_key)
 
         def _chunk(delta: dict[str, Any], finish_reason=None, **extra) -> dict[str, Any]:
@@ -1170,6 +1172,7 @@ class OpenAICompatRoutesMixin:
                     "model": model,
                     "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}], **extra}
         content_sent = False
+        media_buf = _MediaStreamBuffer()
         try:
             await response.write(_sse_frame(_chunk({"role": "assistant"})))
             async for delta in _iter_stream_items(stream_q, agent_task, response):
@@ -1191,7 +1194,13 @@ class OpenAICompatRoutesMixin:
                 else:
                     if delta:
                         content_sent = True
-                    await response.write(_sse_frame(_chunk({"content": delta})))
+                    emitted = media_buf.push(delta)
+                    if emitted:
+                        await response.write(_sse_frame(_chunk({"content": emitted})))
+            # Flush a MEDIA: tag held back across chunk boundaries once the stream ends (#136892).
+            remaining = media_buf.flush()
+            if remaining:
+                await response.write(_sse_frame(_chunk({"content": remaining})))
             # The agent can fail after the queue drains (task raises / result flagged failed or
             # partial): surface a non-"stop" finish_reason like the non-streaming path.
             usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
