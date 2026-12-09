@@ -2388,8 +2388,10 @@ def _summary_fallback_attempt(agent, api_messages: list, summary_api_request_id:
             if fb_client is None:
                 continue
             use_model = normalize_model_for_provider(fb_model, fb_provider) or resolved_model or fb_model
-            # Reuse the existing summary kwargs builder against the fallback model
-            summary_kwargs = _iteration_summary_chat_kwargs(agent, api_messages)
+            # Same kwargs builder the main-loop summary uses (_chat_summary_attempt):
+            # the hand-rolled _iteration_summary_chat_kwargs builder was dropped upstream.
+            summary_kwargs = agent._build_api_kwargs(api_messages)
+            sanitize_outbound_kwargs(agent, summary_kwargs)
             summary_kwargs["model"] = use_model
             try:
                 from agent import relay_llm

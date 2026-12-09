@@ -100,7 +100,7 @@ def _valid_browser_control(value):
 
 def _request_browser_control():
     """Browser control was removed upstream; nothing is bound (a persisted 'browser_control' is accepted and ignored)."""
-    return None
+    return
 
 
 _SURFACE_RE = __import__('re').compile(r'^[a-z0-9|_-]{0,64}$')
@@ -123,7 +123,7 @@ def _request_surface():
 
 def _rebind_browser_control(adapter, data):
     """Browser control was removed upstream: never rebind a persisted principal."""
-    return None
+    return
 
 
 def api_session_vars():
@@ -576,7 +576,7 @@ async def run_api_turn(adapter, *, approval_notify_callback=None, approval_sessi
     def sink(event_type, prompt):
         if event_type == 'approval.request':
             choices = prompt.get('choices') or ()
-            approval_notify_callback({
+            approval_notify_callback({  # ty: ignore[not-callable] -- has_approval (above) guarantees the callback is set
                 **{k: v for k, v in prompt.items() if k not in ('kind', 'prompt_id', 'choices')},
                 'request_id': prompt['prompt_id'], 'allow_session': 'session' in choices,
                 'allow_permanent': 'always' in choices})

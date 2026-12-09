@@ -1205,7 +1205,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             _resumed_s3 = False
             if api is not None and isinstance(api.get('content'), str) and is_continue_word(api['content']):
                 try:
-                    _cp = self._runner.session_store.get_resume_checkpoint(ctx.session_key)
+                    _cp = self._runner.session_store.get_resume_checkpoint(ctx.session_key or "")
                 except Exception:
                     _cp = None
                 _prelude = build_resume_prelude(_cp) if _cp else None
@@ -1233,11 +1233,11 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             _maybe_s3 = getattr(agent, "_s3_pending_resume_checkpoint", None)
             if _maybe_s3 and not _resumed_s3 and api is not None:
                 from gateway.session_authority import _persist_resume_checkpoint_on_interrupt
-                _persist_resume_checkpoint_on_interrupt(self._runner.session_store, agent, ctx.session_key)
+                _persist_resume_checkpoint_on_interrupt(self._runner.session_store, agent, ctx.session_key or "")
             # A consumed resume clears its checkpoint and honestly reports the resumed turn.
             if _resumed_s3:
                 try:
-                    self._runner.session_store.clear_resume_checkpoint(ctx.session_key)
+                    self._runner.session_store.clear_resume_checkpoint(ctx.session_key or "")
                 except Exception:
                     pass
                 if isinstance(result, dict):

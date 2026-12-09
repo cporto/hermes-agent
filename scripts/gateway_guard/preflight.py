@@ -90,11 +90,12 @@ def _alert(msg: str, log_path: str | None) -> None:
     stamp = datetime.datetime.now().isoformat(timespec="seconds")
     print(msg, file=sys.stderr, flush=True)
     if log_path:
-        with open(log_path, "a") as f:
+        with open(log_path, "a", encoding="utf-8") as f:
             f.write(f"{stamp} {msg}\n")
     cmd = os.environ.get("HERMES_PREFLIGHT_ALERT_CMD")  # optional: message on stdin
     if cmd:
-        _run(cmd, shell=True, input=msg, text=True, timeout=30)
+        # HERMES_PREFLIGHT_ALERT_CMD is intentionally a shell command
+        _run(cmd, shell=True, input=msg, text=True, timeout=30)  # noqa: S604 -- env-configured alert command
 
 
 def guard(repo: str, python: str, log_path: str | None = None, modules=MODULES) -> int:

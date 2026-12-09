@@ -1614,7 +1614,7 @@ def _append_batch_results(agent, messages: list, effective_task_id: str, batch: 
             _print_tool_completed(agent, i + 1, tool_duration, _multimodal_text_summary(display_function_result))
 
         _emit_tool_complete_and_risk(agent, ref, display_function_result, risk_metadata, blocked)
-    if pending_interrupt_calls and not getattr(agent, "_s3_pending_resume_checkpoint", None):
+    if pending_interrupt_calls and pending_interrupt_start is not None and not getattr(agent, "_s3_pending_resume_checkpoint", None):
         _stamp_resume_checkpoint(agent, pending_interrupt_calls, round_start=pending_interrupt_start)
     return True
 

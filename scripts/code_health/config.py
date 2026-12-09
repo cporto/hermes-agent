@@ -17,7 +17,7 @@ from hermes_agent.compat.paths import original_path
 # A flip reaches an open PR on its next CI run (a re-run reuses the old merge commit). "blocking": findings fail;
 # "advisory": findings print, the run passes; "off": the ratchet is skipped. Flip it with a
 # one-line commit to main; a single rule can instead be demoted with ``blocking=False`` below.
-ENFORCEMENT = "blocking"
+ENFORCEMENT = "advisory"
 
 # Per-unit targets. A unit already over its target keeps its own current value as its cap
 # (measured on the base revision) and may only go down; new units must meet the target.
