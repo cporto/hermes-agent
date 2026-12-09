@@ -321,8 +321,8 @@ def _initialize_run_state(self, *, store_factory) -> None:
     (
         self._run_owners, self._run_streams, self._run_streams_created, self._active_run_agents,
         self._active_run_tasks, self._run_statuses, self._run_approval_sessions,
-        self._run_last_progress_at,
-    ) = ({} for _ in range(8))
+        self._run_last_progress_at, self._run_session_event_queues,
+    ) = ({} for _ in range(9))
 
 
 def _http_routes(self) -> list[tuple[str, str, Any]]:

@@ -47,6 +47,25 @@ def approval_input_words(input_key: str) -> tuple[str, ...]:
     return tuple(seen)
 
 
+# Bare-word approval replies → (verb, args) for the synthesized slash command. English words
+# (and the thumbs) always match; ``approval.inputs.*`` adds the active language's synonyms.
+_PLAINTEXT_APPROVAL_EXTRA_WORDS: dict[str, tuple[str, str]] = {"👍": ("approve", ""), "👎": ("deny", "")}
+_PLAINTEXT_APPROVAL_INPUT_KEYS: tuple[tuple[str, tuple[str, str]], ...] = (
+    ("approve", ("approve", "")), ("deny", ("deny", "")),
+    ("always", ("approve", "always")), ("session", ("approve", "session")))
+
+
+def approval_reply_words() -> dict[str, tuple[str, str]]:
+    """Word → (verb, args) for the active language: the English list ∪ ``t("approval.inputs.<k>")``.
+    Module-level so surfaces outside GatewayRunner (the api_server card intercept) reuse the
+    canonical word map instead of copying it."""
+    words: dict[str, tuple[str, str]] = dict(_PLAINTEXT_APPROVAL_EXTRA_WORDS)
+    for input_key, verb_args in _PLAINTEXT_APPROVAL_INPUT_KEYS:
+        for word in approval_input_words(input_key):
+            words.setdefault(word, verb_args)
+    return words
+
+
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
 
@@ -784,20 +803,9 @@ class GatewayBusySessionMixin:
             message = t("gateway.busy.drain_rejected", action=self._status_action_gerund())
         await self._send_busy_reply(event, adapter, message)
 
-    # Bare-word approval replies → (verb, args) for the synthesized slash command. English words
-    # (and the thumbs) always match; ``approval.inputs.*`` adds the active language's synonyms.
-    _PLAINTEXT_APPROVAL_EXTRA_WORDS: dict[str, tuple] = {"👍": ("approve", ""), "👎": ("deny", "")}
-    _PLAINTEXT_APPROVAL_INPUT_KEYS: tuple[tuple[str, tuple], ...] = (
-        ("approve", ("approve", "")), ("deny", ("deny", "")),
-        ("always", ("approve", "always")), ("session", ("approve", "session")))
-
     def _plaintext_approval_words(self) -> dict[str, tuple]:
-        """Word → (verb, args) for the active language: the English list ∪ ``t("approval.inputs.<k>")``."""
-        words: dict[str, tuple] = dict(self._PLAINTEXT_APPROVAL_EXTRA_WORDS)
-        for input_key, verb_args in self._PLAINTEXT_APPROVAL_INPUT_KEYS:
-            for word in approval_input_words(input_key):
-                words.setdefault(word, verb_args)
-        return words
+        """Word → (verb, args) for the active language; the canonical map lives at module level."""
+        return approval_reply_words()
 
     async def _route_plaintext_approval_while_busy(self, event: MessageEvent, session_key: str) -> bool:
         """Route a bare "yes"/"no" to the approval handlers while a dangerous-command approval blocks.

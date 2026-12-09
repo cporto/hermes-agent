@@ -3246,49 +3246,18 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         # belong to this session (producer's key, per prior-art: derive, never guess), resolved
         # with strict request_id (session-scoped keys are shared by concurrent turns, so the id
         # is the disambiguator). Also keep the run-scoped legs (FIFO, no request_id) and the raw
-        # session_id fallback for header-carrying clients.
-        from gateway.platforms.api_server_runs import TERMINAL_STATUSES
-        from approval.gate import resolve_gateway_approval, gateway_queue_keys
-        run_ids = []
-        for run_id, status in self._run_statuses.items():  # ty: ignore[missing-attribute] -- injected by _api_runs._initialize_run_state(self) in __init__
-            if status.get("session_id") != session_id:
-                continue
-            if status.get("status") in TERMINAL_STATUSES:
-                continue
-            run_ids.append((status.get("created_at") or 0.0, run_id))
-        # Newest active run first.
-        run_ids.sort(reverse=True)
-        # (park_key, request_id_is_strict):
-        #   run-scoped leg — authoritative map, FIFO (no request_id; turn-unique key is safe).
-        run_legs = [
-            (self._run_approval_sessions.get(rid) or rid, False)  # ty: ignore[missing-attribute] -- injected by _api_runs._initialize_run_state(self) in __init__
-            for _, rid in run_ids
-        ]
-        #   session-scoped legs — the producer's actual queue keys for this session (the
-        #   qualified gateway session key and the raw session_id), strict request_id per prior-art.
-        session_legs = []
-        for qk in gateway_queue_keys():
-            if qk == session_key or (session_id and qk.endswith(":dm:" + session_id)):
-                if qk not in [k for k, _ in session_legs]:
-                    session_legs.append((qk, True))
-        if session_key and not any(k == session_key for k, _ in session_legs):
-            session_legs.append((session_key, True))
-        resolve_legs = run_legs + [l for l in session_legs if not any(k == l[0] for k, _ in run_legs)]
+        # session_id fallback for header-carrying clients. The legs + the resolution live in
+        # api_server_card_intercept so the typed-text card intercept reuses the same ordering.
+        from gateway.platforms import api_server_card_intercept as _card_intercept
+        resolve_legs = _card_intercept.approval_resolve_legs(session_id, session_key, _adapter=self)
         try:
-            resolved = 0
-            for rkey, strict_rid in resolve_legs:
-                try:
-                    n = await asyncio.to_thread(
-                        resolve_gateway_approval, rkey, choice,
-                        resolve_all=body.get("resolve_all") is True,
-                        reason=(reason if isinstance(reason, str) and reason else None),
-                        request_id=((request_id if isinstance(request_id, str) and request_id else None)
-                                    if strict_rid else None))
-                except Exception:
-                    n = 0
-                resolved += n
-                if resolved > 0:
-                    break
+            resolved = await asyncio.to_thread(
+                _card_intercept.resolve_pending_approval, session_id, session_key, choice,
+                _adapter=self, resolve_all=body.get("resolve_all") is True,
+                reason=(reason if isinstance(reason, str) and reason else None),
+                request_id=(request_id if isinstance(request_id, str) and request_id else None))
+            if resolved > 0:
+                self._emit_approval_resolved_events(session_id, choice)
             if resolved == 0:
                 # Fail-open diagnostic: name the actual parked queue keys + notify keys +
                 # each pending entry's request_id so a hard-stop names the real park key
@@ -3419,20 +3388,180 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             # request path (/api/sessions/{session_id}/chat) — so a wake self-post lands where
             # the client will read it. The audited native-session opt-in.
             session_history_delivery="1", **agent_overrides)
-        # New-message session-turn admission: a stale pending clarify would otherwise block
-        # this session's agent thread on a prompt the user has moved past (anti-freeze).
-        # Drop any pending entry keyed to this session (bare id and :dm: variants) so the
-        # fresh turn runs instead of sitting behind the abandoned prompt; best-effort — a
-        # lock/registry hiccup must not fail the incoming message.
+        # Card-text interception: when a clarify or approval card holds this session's run
+        # (agent thread blocked in the prompt wait), typed chat text must resolve the card,
+        # not stack a second concurrent run behind it. classify_card_text resolves the
+        # clarify entry when it classifies "clarify"; the calling handler consumes the
+        # message and answers with a notice. Only plain-string messages can carry a card
+        # answer; anything else admits normally.
+        card_intercept = self._intercept_pending_card(session_id, gateway_session_key, user_message)
+        if card_intercept is None:
+            # New-message session-turn admission: a stale pending clarify would otherwise block
+            # this session's agent thread on a prompt the user has moved past (anti-freeze).
+            # Drop any pending entry keyed to this session (bare id and :dm: variants) so the
+            # fresh turn runs instead of sitting behind the abandoned prompt; best-effort — a
+            # lock/registry hiccup must not fail the incoming message.
+            self._cancel_stale_clarifies(session_id)
+        return {
+            "gateway_session_key": gateway_session_key, "session_id": session_id, "body": body,
+            "user_message": user_message, "runtime_request": runtime_request,
+            "lock_active": lock_active, "card_intercept": card_intercept,
+            "run_kwargs": run_kwargs}, None
+
+    @staticmethod
+    def _cancel_stale_clarifies(session_id: str) -> None:
+        """Best-effort cancel of stale pending clarifies for ``session_id`` (anti-freeze); the
+        admission falls back to this when no card consumed the message."""
         try:
             from approval import clarify_gateway as _cmod
             _cmod.cancel_pending_for_session(session_id)
         except Exception:  # health: allow BLE001 -- clarify cancel is best-effort
             logger.debug("cancel_pending_for_session failed for session %s", session_id, exc_info=True)
-        return {
-            "gateway_session_key": gateway_session_key, "session_id": session_id, "body": body,
-            "user_message": user_message, "runtime_request": runtime_request,
-            "lock_active": lock_active, "run_kwargs": run_kwargs}, None
+
+    def _intercept_pending_card(self, session_id: str, gateway_session_key: Optional[str],
+                                user_message: Any) -> Optional[tuple]:
+        """Classify typed chat text against a pending clarify/approval card holding the session
+        (``gateway.platforms.api_server_card_intercept``); None when the message must be admitted
+        normally. A "clarify" classification has ALREADY resolved the entry (the classification is
+        the resolution); the caller consumes the message. Best-effort: a registry hiccup must
+        never fail the incoming message."""
+        if not isinstance(user_message, str):
+            return None
+        try:
+            from gateway.platforms.api_server_card_intercept import classify_card_text
+            return classify_card_text(session_id, gateway_session_key, user_message, _adapter=self)
+        except Exception:  # health: allow BLE001 -- card intercept is best-effort
+            logger.debug("card intercept classify failed for session %s", session_id, exc_info=True)
+            return None
+
+    @staticmethod
+    def _clarify_answered_notice(text: str) -> str:
+        """The answered confirmation for a clarify resolved from typed text."""
+        try:
+            return t("gateway.clarify.answered", response=text)
+        except Exception:  # health: allow BLE001 -- t() echoes the key on catalog trouble and must never fail the notice; the English fallback is the defined answer
+            return f"Answer delivered: {text}"
+
+    async def _act_on_intercepted_card(
+        self, card: tuple, session_id: str, gateway_session_key: Optional[str], user_message: str,
+    ) -> Optional[tuple[str, str, int]]:
+        """Perform the interception a classification prescribed; None means the card resolved
+        elsewhere in the race window and the caller must fall through to normal admission.
+        Returns ``(display_kind, notice_text, resolved_count)`` for the consumed message."""
+        kind = card[0]
+        if kind == "clarify":
+            logger.info(
+                "api_server intercepted clarify text response (session=%s, outcome=%s)",
+                session_id, card[1])
+            return "clarify.answered", self._clarify_answered_notice(user_message), 1
+        # An approval word resolves FIFO like the messaging /approve //deny handlers; a
+        # deny-and-steer denies every pending approval leg for the session.
+        resolve_all = kind == "deny_and_steer"
+        choice = "deny"
+        if kind == "approval":
+            verb, args = card[1], card[2]
+            choice = (args if args in ("session", "always") else "once") if verb == "approve" else "deny"
+            logger.info(
+                "api_server intercepted approval word reply (session=%s, verb=%s, args=%r)",
+                session_id, verb, args)
+        else:
+            logger.info(
+                "api_server denying pending approval via typed text (session=%s)", session_id)
+        from gateway.platforms.api_server_card_intercept import resolve_pending_approval
+        resolved = await asyncio.to_thread(
+            resolve_pending_approval, session_id, gateway_session_key, choice,
+            _adapter=self, resolve_all=resolve_all)
+        if resolved <= 0:
+            return None  # race: resolved between the checks — admit normally
+        self._emit_approval_resolved_events(session_id, choice)
+        if kind == "deny_and_steer":
+            steered = await self._steer_active_session_run(session_id, user_message)
+            if not steered:
+                logger.info(
+                    "api_server denied pending approval for session %s but no run accepted the steer",
+                    session_id)
+        return "approval.resolved", (
+            "Approval denied." if choice == "deny" else f"Approval processed ({choice})."), resolved
+
+    async def _card_consumed_stream(
+        self, request: web.Request, session_id: str, gateway_session_key: Optional[str],
+        acted: tuple[str, str, int],
+    ) -> web.StreamResponse:  # ty: ignore[missing-union-attribute] -- aiohttp is optional (web is None only without it)
+        """SSE for a chat/stream message a pending card consumed: a ``notice`` (the client
+        collapses the card from pending-controls on send) followed by ``done``."""
+        display_kind, notice, _resolved = acted
+        events = _SessionEventQueue(session_id, f"run_{uuid.uuid4().hex}")
+        response = await self._prepare_sse_response(request, session_id, gateway_session_key)
+        name, payload = events.payload("notice", {
+            "display_kind": display_kind, "message_id": f"msg_{uuid.uuid4().hex}", "notice": notice})
+        await response.write(_sse_frame(payload, event=name, ensure_ascii=False))
+        name, payload = events.payload("done", {})
+        await response.write(_sse_frame(payload, event=name, ensure_ascii=False))
+        return response
+
+    async def _steer_active_session_run(self, session_id: str, steer_text: str) -> bool:
+        """Steer the newest active run of ``session_id`` — the POST /v1/runs/{run_id}/steer
+        machinery without the HTTP request: an authority-owned turn steers through the
+        authority, otherwise the registered agent's ``steer()``. True when a run accepted it."""
+        from gateway.platforms.api_server_run_idempotency import TERMINAL_STATUSES
+        candidates = sorted(
+            ((status.get("created_at") or 0.0, rid)
+             for rid, status in self._run_statuses.items()  # ty: ignore[missing-attribute] -- injected by _api_runs._initialize_run_state(self) in __init__
+             if status.get("session_id") == session_id and status.get("status") not in TERMINAL_STATUSES),
+            reverse=True)
+        from persistence import AuthorityRefusal
+        authority = getattr(self.gateway_runner, "session_authority", None)
+        for _, run_id in candidates:
+            if authority is not None:
+                from gateway.platforms.api_server_authority_runs import run_admission
+                try:
+                    owned = run_admission(self, run_id)
+                except (KeyError, AuthorityRefusal):  # no admission row / admission conflict: not ours to steer
+                    owned = None
+                owned = owned if run_id not in self._stopping_run_ids else None  # ty: ignore[missing-attribute] -- injected by _api_runs._initialize_run_state(self) in __init__
+                if owned is not None:
+                    from gateway.session_contract import SessionRef
+                    auth, row = owned
+                    sid = row["target_session_id"]
+                    try:
+                        _agent, latched = await auth.with_running_generation_async(
+                            sid, row["generation"],
+                            lambda sid=sid, row=row: auth.steer_agent(
+                                SessionRef(auth.profile_id, sid), row["generation"], steer_text))
+                    except (KeyError, AuthorityRefusal):  # the session left the authority meanwhile: next run
+                        continue
+                    if latched:
+                        return True
+                    continue
+            agent = self._active_run_agents.get(run_id)  # ty: ignore[missing-attribute] -- injected by _api_runs._initialize_run_state(self) in __init__
+            if agent is None or not hasattr(agent, "steer"):
+                continue
+            try:
+                if agent.steer(steer_text):
+                    return True
+            except Exception:
+                logger.debug("[api_server] card-intercept steer failed for run %s", run_id, exc_info=True)
+        return False
+
+    def _emit_approval_resolved_events(self, session_id: str, choice: str) -> None:
+        """Best-effort ``approval.resolved`` onto each waiting run's session event queue so its
+        client can collapse the approval card the moment a resolve route settles it. The run
+        status carries the ``approval.request`` payload (request/message ids); the queue may
+        already be gone (the wait timed out) — swallow like the notify bridge."""
+        resolved_state = "denied" if choice in ("deny", "reject") else "approved"
+        for run_id, status in self._run_statuses.items():  # ty: ignore[missing-attribute] -- injected by _api_runs._initialize_run_state(self) in __init__
+            if status.get("session_id") != session_id or status.get("status") != "waiting_for_approval":
+                continue
+            request_event = status.get("approval")
+            queue = self._run_session_event_queues.get(run_id)  # ty: ignore[missing-attribute] -- injected by _api_runs._initialize_run_state(self) in __init__
+            if not isinstance(request_event, dict) or queue is None:
+                continue
+            try:
+                queue.enqueue("approval.resolved", {
+                    "request_id": request_event.get("request_id"), "resolved": resolved_state,
+                    "run_id": run_id, "message_id": request_event.get("message_id")})
+            except Exception:
+                logger.debug("[api_server] approval.resolved emit failed for run %s", run_id, exc_info=True)
 
     @staticmethod
     def _session_headers(session_id: str, gateway_session_key: Optional[str]) -> dict[str, str]:
@@ -3632,6 +3761,17 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         ctx, err = await self._prepare_session_chat(request)
         if err is not None:
             return err
+        card = ctx.get("card_intercept")
+        if card is not None:
+            acted = await self._act_on_intercepted_card(
+                card, ctx["session_id"], ctx["gateway_session_key"], ctx["user_message"])
+            if acted is not None:
+                display_kind, notice, resolved = acted
+                return web.json_response(  # ty: ignore[missing-union-attribute] -- aiohttp is optional (web is None only without it)
+                    {"object": "hermes.session.chat.consumed", "session_id": ctx["session_id"],
+                     "card": display_kind, "notice": notice, "resolved": resolved},
+                    headers=self._session_headers(ctx["session_id"], ctx["gateway_session_key"]))
+            self._cancel_stale_clarifies(ctx["session_id"])  # race: resolved elsewhere — admit normally
         from gateway.platforms.api_server_openai_routes import _response_status
         handed_off = await self._answer_through_live_bot_chat(ctx)
         if handed_off is not None:
@@ -3713,6 +3853,16 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         ctx, err = await self._prepare_session_chat(request)
         if err is not None:
             return err
+        # A pending card (clarify/approval) consumed the message: answer with a notice + done
+        # stream instead of starting a second run behind the card's blocked one. On a race
+        # (the card resolved between the checks) fall through to normal admission.
+        card = ctx.get("card_intercept")
+        if card is not None:
+            acted = await self._act_on_intercepted_card(
+                card, ctx["session_id"], ctx["gateway_session_key"], ctx["user_message"])
+            if acted is not None:
+                return await self._card_consumed_stream(request, ctx["session_id"], ctx["gateway_session_key"], acted)
+            self._cancel_stale_clarifies(ctx["session_id"])
         handed_off = await self._stream_through_live_bot_chat(request, ctx)
         if handed_off is not None:
             return handed_off
@@ -3733,6 +3883,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         # into _RunStream (which assigns its own seq for Last-Event-ID) and mirrors the
         # terminal sentinel, so active-run discovery sees this run as long as it lives.
         self._run_streams[run_id] = _RunStream()  # ty: ignore[missing-attribute] -- injected by _api_runs._initialize_run_state(self) in __init__
+        # The run's own SSE queue, reachable from OTHER routes: a resolve route (POST
+        # /api/sessions/{id}/approval) enqueues ``approval.resolved`` here so the waiting
+        # run's client can collapse its card without waiting for the terminal frames.
+        self._run_session_event_queues[run_id] = events  # ty: ignore[missing-attribute] -- injected by _api_runs._initialize_run_state(self) in __init__
         self._run_streams_created[run_id] = time.time()  # ty: ignore[missing-attribute] -- injected by _api_runs._initialize_run_state(self) in __init__
         # Claim ownership inside the request's profile scope before any run-keyed state
         # exists, so /v1/runs/{id}* control is confined to the starting profile.
@@ -3960,6 +4114,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                         pass
                 self._active_run_agents.pop(run_id, None)
                 self._run_approval_sessions.pop(run_id, None)
+                self._run_session_event_queues.pop(run_id, None)  # ty: ignore[missing-attribute] -- injected by _api_runs._initialize_run_state(self) in __init__
                 # P3 Slice 2 bridge: the run's event channel lives only for the
                 # IN-PROGRESS window. It is dropped by _pump_run_events AFTER the terminal
                 # sentinel has been mirrored (dropping it here, before the pump had read the
