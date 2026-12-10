@@ -1497,6 +1497,27 @@ async def _handle_run_clarify(self, request, *, _api_server):
     return await _respond_authority_run(self, run_id, body, kind='clarify', _api_server=_api_server)
 
 
+def _classify_steer_text(run_id: str, session_id: Optional[str], text: str) -> tuple[str, Optional[Any]]:
+    """Classify *text* against the pending clarify that holds this run's turn, if any.
+
+    Fused lookup covering both run shapes: /v1/runs runs register their clarify under
+    approval_session_key == run_id, Mercury-session runs under the qualified
+    ``:dm:<session_id>`` key. Returns ``(clarify_gateway.TEXT_* outcome, pending entry)``;
+    ``(TEXT_NO_PENDING, None)`` means plain steer. Pure classification: the caller decides
+    whether to steer, and releases the entry itself in the prose case.
+    """
+    from approval import clarify_gateway
+    entry = clarify_gateway.get_pending_for_session(run_id, include_choice_prompts=True)
+    if entry is None and session_id:
+        for key in clarify_gateway.find_session_keys_for_session_id(session_id):
+            entry = clarify_gateway.get_pending_for_session(key, include_choice_prompts=True)
+            if entry is not None:
+                break
+    if entry is None:
+        return clarify_gateway.TEXT_NO_PENDING, None
+    return clarify_gateway.attempt_text_response(entry.clarify_id, text), entry
+
+
 def _steer_refused(_openai_error, run_id):
     return _json_error(_openai_error, f"Run is not currently accepting steer input: {run_id}",
                        code="run_not_accepting_steer", status=409)
@@ -1528,6 +1549,33 @@ async def _handle_steer_run(self, request: web.Request, *, _api_server) -> web.R
         return _json_error(
             _openai_error, "Missing non-empty steer text; expected 'input', 'message', or 'text'.",
             code="invalid_steer_input", status=400)
+    # A blocking clarify may hold this run's turn; typed text here is then the card's
+    # answer, not agent guidance. Classify once, before either steer path. The endpoint
+    # authenticates the run owner, and that same actor is the one answering the card for
+    # Mercury single-user sessions, so no per-sender refusal is ported here.
+    from approval import clarify_gateway
+    session_id = status.get("session_id") or (
+        owned[1]['target_session_id'] if owned is not None else None)
+    try:
+        outcome, pending = _classify_steer_text(run_id, session_id, steer_text)
+    except Exception:
+        logger.exception("[api_server] steer clarify classify failed for run %s", run_id)
+        outcome, pending = clarify_gateway.TEXT_NO_PENDING, None
+    if outcome == clarify_gateway.TEXT_RESOLVED:
+        logger.info("Steer endpoint answered pending clarify (session=%s, id=%s)",
+                    session_id, pending.clarify_id)
+        return web.json_response({"object": "hermes.run.steer", "run_id": run_id,
+                                  "accepted": True, "clarify_answered": pending.clarify_id})
+    if outcome == clarify_gateway.TEXT_REJECTED_SELECTION:
+        logger.info("Steer endpoint retained pending clarify (invalid selection) (session=%s, id=%s)",
+                    session_id, pending.clarify_id)
+        return web.json_response({"object": "hermes.run.steer", "run_id": run_id,
+                                  "accepted": False, "clarify_retained": True})
+    # A prose reply means the user moved on: the steer below goes through, and the clarify is
+    # released only AFTER the steer is accepted/queued (steer FIRST, release SECOND — the woken
+    # agent must find the steer at its next prep; #145161). Unlike the messaging intercept
+    # (run_inbound.py:411), a "/"-prefixed text deliberately classifies as prose: a slash
+    # command in the steer lane IS the user steering a command.
     if owned is not None:
         from gateway.session_contract import SessionRef
         authority, row = owned
@@ -1542,6 +1590,8 @@ async def _handle_steer_run(self, request: web.Request, *, _api_server) -> web.R
         if not latched and not hasattr(agent, "steer"):
             return _steer_refused(_openai_error, run_id)
         if latched:
+            if outcome == clarify_gateway.TEXT_REJECTED_PROSE and pending is not None:
+                clarify_gateway.resolve_gateway_clarify(pending.clarify_id, clarify_gateway.CANCELLED)
             _person_steer_joined(owned)
             _mark_run_event(self, run_id, "run.steered", accepted=True)
             return web.json_response({"object": "hermes.run.steer", "run_id": run_id, "accepted": True})
@@ -1562,6 +1612,8 @@ async def _handle_steer_run(self, request: web.Request, *, _api_server) -> web.R
     # update-by-uid case, and the user;user-wedge note (healed at READ time).
     if owned is not None and accepted:
         _person_steer_joined(owned)
+    if outcome == clarify_gateway.TEXT_REJECTED_PROSE and pending is not None:
+        clarify_gateway.resolve_gateway_clarify(pending.clarify_id, clarify_gateway.CANCELLED)
     _mark_run_event(self, run_id, "run.steered", accepted=True)
     return web.json_response({"object": "hermes.run.steer", "run_id": run_id, "accepted": True})
 
