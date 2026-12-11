@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import shlex
+from contextvars import copy_context
 from typing import Optional, Union
 
 from agent.i18n import t
@@ -950,9 +951,12 @@ class GatewaySessionCommandsMixin:
         _checkpoint_required = _is_truthy(
             ((_load_cfg() or {}).get("compression") or {}).get("checkpoint_required"),
             default=False)
-        tmp_agent = AIAgent(**runtime_kwargs, model=model, max_iterations=4, quiet_mode=True,
+        tmp_agent = await asyncio.to_thread(
+            copy_context().run,
+            lambda: AIAgent(**runtime_kwargs, model=model, max_iterations=4, quiet_mode=True,
                             skip_memory=not _checkpoint_required, enabled_toolsets=["memory"],
-                            session_id=session_id, persistence=getattr(self, "persistence", None))
+                            session_id=session_id, persistence=getattr(self, "persistence", None)),
+        )
         _seed_hygiene_system_prompt(tmp_agent, session_row)
         # Real platform during construction (context engines bind correctly); the stamp afterwards
         # only marks this agent as no real surface. Since #104414 Platform is not a restore-identity
