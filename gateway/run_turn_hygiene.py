@@ -473,7 +473,13 @@ class GatewayTurnHygieneMixin:
                 session_entry.session_id, _hyg_elapsed, fence.progress_observed,
             )
         else:
-            logger.warning(
+            # Message-count-only trigger (the same condition the message budget passes on): the
+            # transcript was oversized by COUNT alone, so a no-progress wait there is expected
+            # bookkeeping on an already-bounded payload, not the token-pressure stall the WARNING
+            # exists for. Telemetry line is unchanged; only the log level moves.
+            _msg_count_triggered = len(attempt.history) >= hs.hard_msg_limit
+            _log_no_progress = logger.info if _msg_count_triggered else logger.warning
+            _log_no_progress(
                 "Session hygiene compression for session %s made no progress for %.1fs "
                 "(total wait %.1fs, ceiling %.1fs); continuing without compression",
                 session_entry.session_id, fence.seconds_since_progress(), _hyg_elapsed, hs.total_ceiling_seconds,
@@ -753,9 +759,16 @@ class GatewayTurnHygieneMixin:
                 # lossy truncation (#100849 bundle).
                 copy_context().run,
                 # task_id = the live turn's dedup bucket (session row id), never "" (= reset every task).
+                # Message-count-only trigger: the transcript alone exceeded the hygiene message bound
+                # (hs.hard_msg_limit, resolved setting — the config KEY is hygiene_hard_message_limit).
+                # Plumb the bound into the compressor so the tail cut summarizes MORE until the assembled
+                # transcript fits it; without it the token-driven cut keeps protect_last_n rows and the
+                # bounded payload silently drops the oldest messages. Only when the count triggered:
+                # token-driven runs keep today's call shape byte-identical.
                 lambda: _hyg_agent._compress_context(
                     _hyg_msgs, "", approx_tokens=plan.approx_tokens, commit_fence=_hyg_commit_fence,
                     task_id=session_entry.session_id or "default", trigger="gateway_hygiene",
+                    **({"message_budget": hs.hard_msg_limit} if plan.msg_count >= hs.hard_msg_limit else {}),
                 ),
             )
             # Register the live worker with shutdown NOW, not only once it is deferred: the default

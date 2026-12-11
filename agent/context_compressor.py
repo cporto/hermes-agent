@@ -4950,9 +4950,87 @@ Write only the summary body. Do not include any preamble or prefix."""
         self._reset_proactive_prune_rearm()
         return compressed
 
+    def _message_budget_anchor_cap(self, messages: list[dict[str, Any]], compress_start: int) -> int:
+        """Highest compress-end boundary that keeps the last-user/last-assistant anchors in the tail.
+        Anchors are HARD for the message budget (the budget wins over ``protect_last_n``, never over
+        these); the boundary itself may sit ON an anchor row (that row is the first tail row). At least
+        the newest row always stays in the tail, mirroring the token cut's floor."""
+        cap = max(0, len(messages) - 1)
+        for anchor_idx in (
+            self._find_last_user_message_idx(messages, compress_start),
+            self._find_last_assistant_message_idx(messages, compress_start),
+        ):
+            if anchor_idx >= 0:
+                cap = min(cap, anchor_idx)
+        return cap
+
+    def _extend_window_for_message_budget(
+        self, messages: list[dict[str, Any]], compress_start: int, compress_end: int,
+        message_budget: int, planned_extra: int = 2,
+    ) -> Optional[int]:
+        """Plan a compress-end boundary whose ASSEMBLED transcript fits ``message_budget``.
+
+        Gateway session hygiene passes the hygiene message bound when COUNT alone triggered the run;
+        without it the token-driven cut keeps the ``protect_last_n`` floor and the assembled payload
+        silently still exceeds the bound. The count math is the assembled shape: head rows + at most one
+        summary row (0 when merged into the tail) + tail rows; ``planned_extra`` margins the summary-row
+        rounding and ``_finalize_compressed`` additions (in-flight task restatement). Extensions only ever
+        summarize MORE (``compress_end`` grows), so the ``protect_last_n`` floor is soft here — the budget
+        wins over it; the last-user/last-assistant anchors do not. Returns the new boundary, or ``None``
+        when no anchored, group-clean cut can satisfy the budget (the caller returns the transcript
+        unchanged).
+        """
+        n = len(messages)
+
+        def _planned(end: int) -> int:
+            return compress_start + (n - end) + planned_extra
+
+        if _planned(compress_end) <= message_budget:
+            return compress_end
+        target = compress_start + n + planned_extra - message_budget  # smallest end whose plan fits
+        cap = self._message_budget_anchor_cap(messages, compress_start)
+        if cap <= compress_end or target > cap:
+            return None
+        end = max(target, compress_end)
+        while True:
+            if end > cap:
+                return None
+            if messages[end].get("role") == "tool":
+                # The tail would start with results whose parent assistant stays behind in the window
+                # (orphaned tail results get dropped): hop past the whole result run, so the group is
+                # summarized whole.
+                end = self._align_boundary_forward(messages, end)
+                continue
+            # A tail opening on the parent assistant itself is whole (its results follow IN the tail).
+            # Re-run the token cut's own alignment; it only ever pulls the boundary back (summarize
+            # LESS), so prefer it only when the budget still lands there.
+            aligned = self._align_boundary_backward(messages, end)
+            if (compress_end < aligned <= cap and messages[aligned].get("role") != "tool"
+                    and _planned(aligned) <= message_budget):
+                end = aligned
+            return end
+
+    def _message_budget_unsatisfiable(
+        self, telemetry: dict[str, Any], plan_messages: list[dict[str, Any]], canonical_messages: list[dict[str, Any]],
+        compress_start: int, compress_end: int, message_budget: int, n_messages: int,
+    ) -> list[dict[str, Any]]:
+        """Today's structural no-op shape for a budget no anchored, group-clean cut can meet: regions
+        recorded, telemetry stamped, transcript returned unchanged (fail closed — never a silent drop)."""
+        self._record_compression_regions(
+            head_messages=plan_messages[:compress_start], middle_messages=[], tail_messages=plan_messages[compress_end:],
+        )
+        self._structural_no_op_result(
+            telemetry, "message_budget_unsatisfiable",
+            f"transcript of {n_messages} messages cannot meet message budget {message_budget} "
+            "within the last-user/last-assistant anchors",
+            n_messages,
+        )
+        return canonical_messages
+
     def compress(
         self, messages: list[dict[str, Any]], current_tokens: Optional[int] = None, focus_topic: Optional[str] = None,
         force: bool = False, memory_context: str = "", bypass_cooldown: bool = False,
+        message_budget: Optional[int] = None,
     ) -> list[dict[str, Any]]:
         """Summarize the middle turns: prune tool-result bodies (tool-call args untouched), protect head and a
         token-budget tail from the pruned copy, summarize, then clean orphaned tool pairs. ``force`` clears the failure cooldown and bypasses
@@ -4968,6 +5046,10 @@ Write only the summary body. Do not include any preamble or prefix."""
         bypass_cooldown: If True, run the summary LLM even while the summary-failure cooldown is armed,
         WITHOUT clearing it (#100661). Set by provider-proven overflow recovery, which is already bounded by
         the caller's attempt budget.
+        message_budget: Optional hard cap on the ASSEMBLED transcript's message count (gateway session
+        hygiene passes its message bound when count alone triggered it). The summarized window extends
+        backward until the assembled result fits; unsatisfiable budgets return the transcript unchanged.
+        None keeps today's behavior byte-identical.
         """
         # A detached stale attempt must not even reset per-call state the fallback owns. Staleness that
         # arises mid-compress is caught by the write-point gates below; this covers stale-at-entry.
@@ -5006,11 +5088,28 @@ Write only the summary body. Do not include any preamble or prefix."""
                 n_messages,
             )
             return canonical_messages
+        # Message budget (gateway hygiene): plan the window so the ASSEMBLED transcript fits. Applied
+        # before the prepared pass (an unsatisfiable budget must not consume it) and again after the
+        # prepared boundary override (it can pull the cut back under the target).
+        if message_budget is not None:
+            budget_end = self._extend_window_for_message_budget(messages, compress_start, compress_end, message_budget)
+            if budget_end is None:
+                return self._message_budget_unsatisfiable(
+                    telemetry, messages, canonical_messages, compress_start, compress_end, message_budget, n_messages,
+                )
+            compress_end = budget_end
         prepared = self._take_prepared_summary(
             messages, compress_start, fresh=bool(force or focus_topic or bypass_cooldown),
             provider_context=bool(memory_context.strip()),
         )
         compress_end = prepared.compress_end if prepared is not None else compress_end
+        if message_budget is not None:
+            budget_end = self._extend_window_for_message_budget(messages, compress_start, compress_end, message_budget)
+            if budget_end is None:
+                return self._message_budget_unsatisfiable(
+                    telemetry, messages, canonical_messages, compress_start, compress_end, message_budget, n_messages,
+                )
+            compress_end = budget_end
         # Summarize first, archive after: the summarizer reads the ORIGINAL rows; _commit_window writes later.
         plan, messages = messages, summary_view(messages, canonical_messages, compress_start, compress_end)
         turns_to_summarize = messages[compress_start:compress_end]
@@ -5064,6 +5163,29 @@ Write only the summary body. Do not include any preamble or prefix."""
         # Phase 4: the summary exists, so archive what the compaction drops or shortens, then assemble.
         messages, pruned_count = self._commit_window(canonical_messages, plan, pruned_count, compress_start, compress_end)
         compressed = self._assemble_with_archive_list(messages, compress_start, compress_end, scan, summary)
+        # Post-assembly budget check: the plan margin can still be beaten (extra finalize rows, an
+        # observed overhead the estimate missed). Extend the window further and re-commit + re-assemble —
+        # never re-summarize; the extra rows ride the existing summary and the archive list. Bounded:
+        # unsatisfiable budgets return today's no-op shape rather than an over-budget result.
+        if message_budget is not None:
+            budget_passes = 0
+            while len(compressed) > message_budget and budget_passes < 4:
+                _overhead = max(len(compressed) - compress_start - (len(messages) - compress_end), 0)
+                extended = self._extend_window_for_message_budget(
+                    messages, compress_start, compress_end, message_budget, planned_extra=_overhead + 1,
+                )
+                if extended is None or extended <= compress_end:
+                    break
+                compress_end = extended
+                budget_passes += 1
+                messages, pruned_count = self._commit_window(
+                    canonical_messages, plan, pruned_count, compress_start, compress_end,
+                )
+                compressed = self._assemble_with_archive_list(messages, compress_start, compress_end, scan, summary)
+            if len(compressed) > message_budget:
+                return self._message_budget_unsatisfiable(
+                    telemetry, messages, canonical_messages, compress_start, compress_end, message_budget, n_messages,
+                )
         return self._finalize_compressed(compressed, canonical_messages, n_messages, spare_pending_images, pruned_count)
 
     def _assemble_compressed(
