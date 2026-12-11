@@ -445,7 +445,8 @@ async def stats(connection, ref, params):
     await connection.authority.resolve(connection.actor, ref)
     agent = connection.authority.agent(ref)
     live = connection.authority.sessions.get(ref.session_id)
-    result = usage_stats(agent) | await asyncio.to_thread(compacted_context, connection.authority, ref, live, agent)
+    result = (await asyncio.to_thread(usage_stats, agent)) | await asyncio.to_thread(
+        compacted_context, connection.authority, ref, live, agent)
     result["compression_count"] = carried_compression_count(live, agent)
     if agent is None:
         warm_until = await asyncio.to_thread(stored_warm_until, connection.authority, ref)

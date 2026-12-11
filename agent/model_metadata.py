@@ -2189,6 +2189,21 @@ def _resolve_provider_aware_context_length(model: str, base_url: str, api_key: s
     return None
 
 
+def _raise_if_called_on_event_loop() -> None:
+    """The resolver's later steps can block on HTTPS metadata fetches, so a call running on the
+    event loop would stall the whole gateway: refuse it and point at the async twin / a worker
+    thread. get_model_context_length_async wraps this via asyncio.to_thread, which runs in a
+    worker thread where get_running_loop raises RuntimeError — the guard does not fire there."""
+    import asyncio
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    raise RuntimeError(
+        "get_model_context_length blocks and must not run on the event loop; "
+        "use get_model_context_length_async or defer the call to a worker thread (asyncio.to_thread).")
+
+
 @records_context_defaults
 def get_model_context_length(
     model: str, base_url: str = "", api_key: str = "", config_context_length: int | None = None,
@@ -2200,6 +2215,7 @@ def get_model_context_length(
     probe, Ollama); 4 Anthropic /v1/models (API keys only); 5 provider-aware (profile live
     catalog, Nous, Codex OAuth, GMI, Ollama, OpenRouter live, models.dev); 6 OpenRouter for
     unknown providers; 7 local server; 8 hardcoded defaults; 9 256K fallback."""
+    _raise_if_called_on_event_loop()
     # 0. Explicit config override — user knows best
     if isinstance(config_context_length, int) and config_context_length > 0:
         return config_context_length
