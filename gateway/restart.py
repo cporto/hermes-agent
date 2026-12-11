@@ -1,14 +1,20 @@
 """Shared gateway restart constants and supervisor detection helpers."""
 
 import importlib
+import logging
 import math
 import os
 import re
 import subprocess
 import sys
+import threading
 from collections.abc import Callable, Mapping
 
+from agent.async_utils import safe_schedule_threadsafe
 from hermes_cli.config import DEFAULT_CONFIG
+
+# Log-record parity with the origin module (gateway/run.py).
+logger = logging.getLogger("gateway.run")
 # v0.23.6 processes cache hermes_constants at boot before GATEWAY_FATAL_CONFIG_EXIT_CODE moved there.
 GATEWAY_FATAL_CONFIG_EXIT_CODE = getattr(
     importlib.import_module("hermes_constants"), "GATEWAY_FATAL_CONFIG_EXIT_CODE", 78
@@ -35,6 +41,102 @@ def map_fatal_config_exit_for_launchd(returncode: int) -> int:
     if returncode == GATEWAY_FATAL_CONFIG_EXIT_CODE:
         return 0
     return returncode
+
+
+def orphaned_now(original_ppid: int, current_ppid: int) -> bool:
+    """True when the supervisor chain died under a serving gateway: it is an orphan NOW.
+
+    The gateway records its parent pid at startup ONLY when that parent is not already
+    pid 1: a nohup/detached launch legitimately STARTS reparented to launchd/init, so
+    ``current_ppid == 1`` there is the launch shape, never a dead supervisor — an
+    ``original_ppid`` of 1 therefore never fires. Later, ``current_ppid == 1`` means every
+    ancestor between the gateway and launchd exited without signalling it — launchd's
+    ``kickstart -k`` kills only the tracked osascript+stderr-timestamp wrapper chain, not
+    the Popen'd gateway grandchild — leaving an orphan that serves the port while the job's
+    respawn cannot attach to it (the non-convergent split). The caller drains and exits
+    :data:`GATEWAY_SERVICE_RESTART_EXIT_CODE` so ``KeepAlive.SuccessfulExit=false``
+    respawns a cleanly supervised gateway.
+    """
+    return original_ppid != 1 and current_ppid == 1 and original_ppid != current_ppid
+
+
+# Orphan self-exit checker cadence while the gateway serves. 5 s: the supervisor chain can
+# only die under it (``kickstart -k``, wrapper SIGKILL) and launchd's ThrottleInterval then
+# adds up to ~30 s, so detection latency — not CPU — is the budget.
+ORPHAN_SELF_EXIT_TICK_S = 5.0
+
+
+def check_orphan_self_exit(
+    runner: object,
+    loop: object | None,
+    *,
+    original_ppid: int | None = None,
+    current_ppid: int | None = None,
+) -> bool:
+    """One orphan-liveness evaluation; True (and schedules the exit-75 restart) when orphaned.
+
+    Exemptions, in order: the checker never arms when the launch parent was ALREADY pid 1
+    (``runner._original_ppid`` is None — the nohup/detached fallback, see
+    :func:`orphaned_now`); and it never fires outside steady serving — startup, an in-progress
+    drain/stop or an already-requested restart owns the exit instead. When it fires, the
+    restart goes through the SAME channel the SIGUSR1 restart path uses —
+    ``runner.request_restart(detached=False, via_service=True)`` scheduled on the event loop —
+    so the full graceful teardown runs and the process exits
+    :data:`GATEWAY_SERVICE_RESTART_EXIT_CODE` for the supervisor to relaunch it.
+
+    ``original_ppid`` / ``current_ppid`` are test seams (``None`` = the recorded / live value).
+    """
+    original = original_ppid if original_ppid is not None else getattr(runner, "_original_ppid", None)
+    if not original:  # never armed: the launch parent was already launchd/init (nohup/detached)
+        return False
+    if (
+        not getattr(runner, "_running", False)
+        or getattr(runner, "_draining", False)
+        or getattr(runner, "_stop_task", None) is not None
+        or getattr(runner, "_restart_task_started", False)
+    ):
+        return False  # startup / draining / an in-flight stop or restart owns the exit
+    current = current_ppid if current_ppid is not None else os.getppid()
+    if not orphaned_now(original, current):
+        return False
+    logger.warning(
+        "Gateway orphaned in steady serving: original parent pid %d, current parent pid %d — the "
+        "supervisor chain died without signalling this process (launchd `kickstart -k` kills only "
+        "the tracked wrapper). Draining and exiting %d so the service manager respawns a "
+        "cleanly-supervised gateway.",
+        original, current, GATEWAY_SERVICE_RESTART_EXIT_CODE,
+    )
+
+    async def _request_restart_on_loop() -> None:
+        # Runs ON the loop: request_restart schedules its tasks against the running loop.
+        runner.request_restart(detached=False, via_service=True)
+
+    safe_schedule_threadsafe(_request_restart_on_loop(), loop)
+    return True
+
+
+def start_orphan_self_exit_checker(
+    stop_event: threading.Event,
+    runner: object,
+    loop: object | None,
+    *,
+    tick_s: float = ORPHAN_SELF_EXIT_TICK_S,
+) -> threading.Thread:
+    """Daemon checker with a ``tick_s`` tick while the gateway serves; stops with ``stop_event``.
+
+    Lives under the housekeeping thread's lifecycle: it shares that loop's stop event, so it
+    dies exactly when the housekeeping thread does (the shutdown tail awaits the event)."""
+    def _run() -> None:
+        while not stop_event.wait(timeout=tick_s):
+            try:
+                check_orphan_self_exit(runner, loop)
+            except Exception:  # health: allow BLE001 -- a checker tick must never kill its thread
+                logger.debug("orphan self-exit check failed", exc_info=True)
+
+    thread = threading.Thread(target=_run, name="orphan-self-exit", daemon=True)
+    thread.start()
+    return thread
+
 
 # Set by ``hermes gateway run --external-supervisor``. Unlike systemd's INVOCATION_ID
 # and launchd's XPC_SERVICE_NAME, this survives wrappers that replace the child

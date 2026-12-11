@@ -3270,6 +3270,13 @@ class GatewayRunner(
         except Exception:
             logger.debug("could not set multiplex-active flag", exc_info=True)
         self.adapters: dict[Platform, BasePlatformAdapter] = {}
+        # Orphan self-exit arming (gateway/restart.py): record the parent pid at runner
+        # construction — BEFORE any supervisor could die mid-start — but only when it is not
+        # already launchd/init (1): a nohup/detached launch legitimately starts reparented to 1,
+        # so ppid==1 there is the launch shape, never a dead supervisor, and the checker must
+        # not arm for it.
+        _parent_pid = os.getppid()
+        self._original_ppid = _parent_pid if _parent_pid != 1 else None
         # Non-None means SessionDB init failed — the gateway broadcasts a one-time warning to the home
         # channel(s) after connecting so the user learns persistence is broken before /resume fails.
         # See #88235.
@@ -4295,6 +4302,12 @@ def _start_gateway_housekeeping(
             served_homes, lambda: _drain_restart_safe_cron_deliveries(adapters, loop, runner))
 
     logger.info("Gateway housekeeping started (interval=%ds)", interval)
+    if runner is not None:
+        # Orphan self-exit (launchd `kickstart -k` / wrapper SIGKILL leaves the gateway serving
+        # the port while the job's respawn cannot attach): a 5s-tick checker shares this loop's
+        # stop event, so it dies exactly when this thread does. See gateway/restart.py.
+        from gateway.restart import start_orphan_self_exit_checker
+        start_orphan_self_exit_checker(stop_event, runner, loop)
     tick_count, idle_fence = 0, IdleTaskFence(stop_event)
     while not stop_event.is_set():
         tick_count += 1
