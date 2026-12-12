@@ -2839,6 +2839,15 @@ def _resolve_compress_call(
                 "context engine %s does not accept memory_context; continuing without provider-supplied summary context",
                 engine_name,
             )
+    if message_budget is not None and "message_budget" not in compress_kwargs:
+        engine_name = getattr(agent.context_compressor, "name", type(agent.context_compressor).__name__)
+        if getattr(agent, "_last_budget_unsupported_engine", None) != engine_name:
+            agent._last_budget_unsupported_engine = engine_name
+            logger.warning(
+                "context engine %s does not accept message_budget; the caller's message count bound "
+                "(%s) cannot be enforced by this engine",
+                engine_name, message_budget,
+            )
     return compress_fn, compress_kwargs
 
 
