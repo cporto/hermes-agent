@@ -3409,9 +3409,44 @@ def _candidate_rejected(
     if compressed == messages_before_compression or (
         _strip_marker_for_comparison(compressed) == _strip_marker_for_comparison(messages_before_compression)
     ):
-        logger.info(
-            "Compression made no progress (session=%s) — skipping boundary rewrite.", agent.session_id or "none"
-        )
+        # S1 (fused 2026-12-14): surface the engine's own stamped structural class.
+        # The stamp is trusted ONLY when the telemetry payload belongs to THIS attempt
+        # (same identity predicate as the telemetry emitter): a stale payload's class
+        # must never label this attempt — the emitter's defer only blocks generic labels
+        # from overwriting an own stamp, so a stale specific label would pass through.
+        _seed = attempt.seed if isinstance(attempt.seed, dict) else {}
+        _tel = getattr(agent.context_compressor, "_last_compression_telemetry", None)
+        _own = isinstance(_tel, dict) and _tel.get("attempt_id") == _seed.get("attempt_id")
+        _stamped = _tel.get("failure_class") if _own else None
+        if _stamped:
+            # Transition-level logging (industry: alerts on class changes, not repeats);
+            # per-attempt telemetry rows stay untouched.
+            if getattr(agent.context_compressor, "_last_no_progress_logged_class", None) == _stamped:
+                logger.debug(
+                    "Compression made no progress (session=%s, engine_class=%s) — skipping boundary rewrite (repeat).",
+                    agent.session_id or "none", _stamped,
+                )
+            else:
+                logger.info(
+                    "Compression made no progress (session=%s, engine_class=%s) — skipping boundary rewrite.",
+                    agent.session_id or "none", _stamped,
+                )
+                with contextlib.suppress(Exception):
+                    agent.context_compressor._last_no_progress_logged_class = _stamped
+        else:
+            logger.info(
+                "Compression made no progress (session=%s) — skipping boundary rewrite.", agent.session_id or "none"
+            )
+            # Instrument (fused 2026-12-14): the next live abort must say WHY it is
+            # unstamped — own-but-unstamped means the live branch bypasses the stamping
+            # exits; a stale attempt_id means the payload outlived its attempt.
+            logger.debug(
+                "No-progress reason probe: telemetry attempt_id=%s seed attempt_id=%s method=%s failure_class=%s",
+                _tel.get("attempt_id") if isinstance(_tel, dict) else None,
+                _seed.get("attempt_id"),
+                _tel.get("method") if isinstance(_tel, dict) else None,
+                _tel.get("failure_class") if isinstance(_tel, dict) else None,
+            )
         # Unchanged output would fail identically next turn; arm structural backoff so
         # auto-compress stops re-firing each turn (success lifts it, force overrides).
         with _swallow('no-progress backoff arm failed', exc_info=True):
