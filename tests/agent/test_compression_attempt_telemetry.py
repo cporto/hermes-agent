@@ -229,12 +229,12 @@ def test_automatic_compaction_counts_once_in_shared_metrics(monkeypatch, fake_ll
     ]
 
 
-def test_structural_no_op_is_counted_skipped_with_the_compressors_class(caplog, monkeypatch):
+def test_structural_no_op_is_ignored_by_shared_metrics(caplog, monkeypatch):
     """A transcript that fits inside the protected tail makes no summary call: the attempt log names
-    ``no_compressible_window`` (not the caller's generic ``no_progress``) and the shared metric counts
-    it ``skipped``, not ``failed`` (#131412)."""
+    ``no_compressible_window`` (not the caller's generic ``no_progress``) and the shared metric treats
+    it as IGNORED — neither failed nor skipped, so no ``hermes.compression.count`` row is recorded
+    (the gateway-side backoff owns the retry spacing)."""
     from hermes_cli.observability import shared_metrics_events
-    from hermes_cli.observability.shared_metrics_fields import compression_fields
 
     recorded = []
     monkeypatch.setattr(shared_metrics_events, "record_compression", lambda **kw: recorded.append(kw))
@@ -255,9 +255,7 @@ def test_structural_no_op_is_counted_skipped_with_the_compressors_class(caplog, 
     assert compressed == messages
     payload = _extract_telemetry(caplog)
     assert (payload["commit_status"], payload["failure_class"]) == ("aborted", "no_compressible_window")
-    assert [(f["outcome"], f["failure_class"]) for f in (compression_fields(**kw) for kw in recorded)] == [
-        ("skipped", "no_compressible_window")
-    ]
+    assert recorded == []
 
 
 @pytest.mark.parametrize(

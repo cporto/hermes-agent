@@ -87,12 +87,26 @@ def discard_compression_attempt() -> None:
     _compression_attempt.pending = None
 
 
+def _structural_no_op_classes() -> frozenset[str]:
+    """The engine's stamped structural no-op classes (agent/compaction_events.py::
+    _STRUCTURAL_NO_OP_CLASSES): an attempt carrying one is "ignored" — neither failed nor skipped, so
+    no compression row is recorded at all (a session that simply has nothing eligible to compress must
+    not read as broken, and the backoff outside owns the retry spacing)."""
+    from agent.compaction_events import _STRUCTURAL_NO_OP_CLASSES
+
+    return _STRUCTURAL_NO_OP_CLASSES
+
+
 def finish_compression_attempt(
     commit_status: str, failure_class: str | None, context_length: Any, agent: Any = None,
 ) -> None:
     """Count this thread's pending compression attempt once; a committed one broke the prompt cache."""
     pending, _compression_attempt.pending = getattr(_compression_attempt, "pending", None), None
     if not pending:
+        return
+    # Ignored structural no-ops record NOTHING (checked on the RAW class: some of these collapse to
+    # "other" in the shared-metrics closed set by design).
+    if commit_status != "committed" and failure_class in _structural_no_op_classes():
         return
     # Classify the stored value, so the outcome and the recorded reason always agree.
     committed = commit_status == "committed"

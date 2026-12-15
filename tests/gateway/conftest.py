@@ -42,6 +42,18 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def _isolate_hygiene_no_progress_backoff():
+    """Clear the module-level no-progress backoff (gateway/run_turn_hygiene.py) around each test: it is
+    per-session PROCESS state by design, so a refused-compression test would otherwise hold later
+    tests' compression on the same session id."""
+    from gateway import run_turn_hygiene
+
+    run_turn_hygiene._no_progress_backoffs.clear()
+    yield
+    run_turn_hygiene._no_progress_backoffs.clear()
+
+
+@pytest.fixture(autouse=True)
 def _join_api_turn_workers():
     """Join the API turn workers a test left running, as its loop's teardown used to.
 

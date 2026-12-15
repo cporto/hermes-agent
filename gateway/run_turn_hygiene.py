@@ -7,6 +7,7 @@ import asyncio
 import dataclasses
 import inspect
 import json
+import math
 import os
 import queue
 import threading
@@ -37,6 +38,76 @@ if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
+
+# --- No-progress backoff (session hygiene), process-local, per session id -----------------------
+# A hygiene compression that neither rotated nor compacted in place and did not abort (the engine
+# returned the transcript unchanged — a structural no-op or a plugin engine's count-neutral pass)
+# would fail identically every turn: the attempt is cheap and fail-closed, but the transcript never
+# shrinks and the #21301 warning re-fires per turn. Arm after such a refusal and consult in the plan
+# phase so the attempt stops re-firing. Module-level state deliberately NOT persisted: a restart
+# clears it, costing one fresh attempt (accepted by spec). A held skip NEVER extends the arm and
+# never records a cooldown or streak; attempts that aborted with a summary error keep the existing
+# failure-cooldown path (no double arm).
+_NO_PROGRESS_BACKOFF_SECONDS = 30 * 60.0
+_NO_PROGRESS_BACKOFF_MIN_GROWTH = 20
+_no_progress_backoffs: dict[str, dict[str, Any]] = {}
+_no_progress_backoff_lock = threading.Lock()
+
+
+def _no_progress_lift_growth(active_count_at_arm: int) -> int:
+    """New-message growth that lifts the backoff: max(20, 5% of the count observed at arm time)."""
+    return max(_NO_PROGRESS_BACKOFF_MIN_GROWTH, math.ceil(0.05 * active_count_at_arm))
+
+
+def _arm_hygiene_no_progress_backoff(session_id: str, *, reason: str, active_count: int) -> None:
+    """(Re)arm the no-progress backoff for one session."""
+    with _no_progress_backoff_lock:
+        _no_progress_backoffs[session_id] = {
+            "reason": reason, "active_count_at_arm": active_count,
+            "armed_monotonic": time.monotonic(), "skip_logged": False,
+        }
+
+
+def _clear_hygiene_no_progress_backoff(session_id: str) -> None:
+    """A committed compression (rotated or in place) lifts the backoff."""
+    with _no_progress_backoff_lock:
+        _no_progress_backoffs.pop(session_id, None)
+
+
+def _consult_hygiene_no_progress_backoff(
+    session_id: str, msg_count: int,
+) -> tuple[Optional[dict[str, Any]], bool, Optional[str]]:
+    """Consult the per-session no-progress backoff. Returns ``(state, first_skip, lifted_reason)``:
+    while the backoff holds, ``state`` is the armed record (never extended) and ``first_skip`` says
+    whether this is the first skip since the arm (transition-level logging); when a lift condition
+    fired, ``state`` is None and ``lifted_reason`` names it — the arm is cleared so this turn runs a
+    fresh attempt. Lifts on the FIRST of: new-message growth >= K (K = max(20, ceil(5% of
+    active_count_at_arm)) measured against the count at arm time), or 30 minutes wall clock. A
+    committed compaction clears the arm in the apply-result success path instead."""
+    with _no_progress_backoff_lock:
+        state = _no_progress_backoffs.get(session_id)
+        if state is None:
+            return None, False, None
+        if msg_count >= state["active_count_at_arm"] + _no_progress_lift_growth(state["active_count_at_arm"]):
+            del _no_progress_backoffs[session_id]
+            return None, False, f"+{msg_count - state['active_count_at_arm']} new messages"
+        if time.monotonic() - state["armed_monotonic"] >= _NO_PROGRESS_BACKOFF_SECONDS:
+            del _no_progress_backoffs[session_id]
+            return None, False, "30-minute wall clock expired"
+        first_skip = not state["skip_logged"]
+        state["skip_logged"] = True
+        return state, first_skip, None
+
+
+def _log_hygiene_no_progress_skip(state: dict[str, Any], first_skip: bool, session_id: str) -> None:
+    """One transition-level line per arm (INFO), repeats at DEBUG: names the armed reason and the
+    lift condition."""
+    (logger.info if first_skip else logger.debug)(
+        "Session hygiene: skipping compression for %s; no-progress backoff active (armed: %s) — "
+        "lifts on +%s new messages or after %s minutes",
+        session_id, state["reason"], _no_progress_lift_growth(state["active_count_at_arm"]),
+        int(_NO_PROGRESS_BACKOFF_SECONDS // 60),
+    )
 
 
 class GatewayTurnHygieneMixin:
@@ -227,6 +298,22 @@ class GatewayTurnHygieneMixin:
                 "another compression is already in flight", session_entry.session_id,
             )
             _needs_compress = False
+
+        if _needs_compress:
+            # Per-session in-memory no-progress backoff (process-local), consulted AFTER the DB
+            # cooldown and the in-flight lock: a refused rewrite (no rotation, no in-place commit,
+            # no abort) would fail identically next turn, so hold the attempt until the lift.
+            _backoff, _first_skip, _lifted = _consult_hygiene_no_progress_backoff(
+                session_entry.session_id, _msg_count,
+            )
+            if _backoff is not None:
+                _log_hygiene_no_progress_skip(_backoff, _first_skip, session_entry.session_id)
+                _needs_compress = False
+            elif _lifted:
+                logger.info(
+                    "Session hygiene: no-progress backoff for %s lifted (%s) — running a fresh "
+                    "compression attempt", session_entry.session_id, _lifted,
+                )
 
         if _needs_compress:
             logger.info(
@@ -628,6 +715,17 @@ class GatewayTurnHygieneMixin:
             new_tokens=_new_tokens,
         ):
             await asyncio.to_thread(_reset_hygiene_failure_streak, self, session_key)
+        if _hyg_rotated or _hyg_in_place:
+            # A committed compression lifts the no-progress backoff: fresh evidence replaced the arm.
+            _clear_hygiene_no_progress_backoff(session_entry.session_id)
+        elif not _hyg_aborted:
+            # Refused rewrite (rotated=False, in_place=False) that did not abort: the engine returned
+            # the transcript unchanged, so the identical attempt would re-fire every turn. Arm the
+            # per-session no-progress backoff. Aborted attempts keep the failure-cooldown path below
+            # (no double arm).
+            _arm_hygiene_no_progress_backoff(
+                session_entry.session_id, reason="no_progress", active_count=plan.msg_count,
+            )
         if _hyg_aborted:
             await self._hmwa_hygiene_record_failure_cooldown(
                 hs, session_key, session_entry.session_id,

@@ -245,16 +245,18 @@ COMPRESSION_TRIGGERS = frozenset({"auto", "manual", "other", "overflow"})
 COMPRESSION_OUTCOMES = frozenset({"failed", "skipped", "success"})
 # Why an attempt was skipped or failed: the attempt log's own ``failure_class`` names
 # (agent/conversation_compression*.py, agent/context_compressor.py). Skips are attempts that ended
-# before anything could fail (another path held the lock, nothing summarizable so no model call, the
-# user stopped it, a newer attempt replaced it). ``exception:<Type>`` / ``rollback:<Type>`` keep only
-# their prefix; any other value reads ``other``, a failure with no class ``unknown``.
+# before anything could fail (another path held the lock, the user stopped it, a newer attempt
+# replaced it). ``exception:<Type>`` / ``rollback:<Type>`` keep only their prefix; any other value
+# reads ``other``, a failure with no class ``unknown``. Structural no-ops are "ignored" — neither
+# failed nor skipped — and never reach a row here (shared_metrics_events excludes them);
+# insufficient_messages is a FAILURE (a bug signal on a large session, not a pre-LLM skip).
 COMPRESSION_SKIP_CLASSES = frozenset({
-    "attempt_superseded", "empty_post_handoff_window", "explicit_interrupt", "insufficient_messages",
+    "attempt_superseded", "empty_post_handoff_window", "explicit_interrupt",
     "lock_contended", "no_compressible_window", "snapshot_stale",
 })
 COMPRESSION_FAILURE_CLASSES = COMPRESSION_SKIP_CLASSES | frozenset({
     "aux_model_fallback", "commit_fence_cancelled", "empty_transcript", "exception", "feasibility_skip",
-    "no_progress", "none",
+    "insufficient_messages", "no_progress", "none",
     "other", "pool_saturated", "rollback", "session_split_failed", "stall_deterministic_fallback",
     "stall_interrupted", "summary_auth_failure", "summary_empty_content_failure", "summary_generation_aborted",
     "summary_generation_failed", "summary_network_failure", "summary_overload_degraded",

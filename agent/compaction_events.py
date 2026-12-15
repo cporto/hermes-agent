@@ -47,7 +47,16 @@ _TRIGGER_CLASSES = {
 _TRIGGER_CLASS_VALUES = frozenset({"auto", "manual", "overflow", "provider", "unknown"})
 # The error-classifier reasons whose recovery compresses with ``trigger="overflow"``.
 _OVERFLOW_REASONS = CONTEXT_PRESSURE_REASON_VALUES
-_OUTCOMES = frozenset({"committed", "aborted", "failed", "skipped", "blocked"})
+_OUTCOMES = frozenset({"committed", "aborted", "failed", "skipped", "blocked", "ignored"})
+# Structural no-op classes the engine stamps via ``_structural_no_op_result`` (agent/context_compressor.py):
+# nothing eligible to compress — no LLM call, transcript returned unchanged by design, so the identical
+# attempt would re-fire every turn. An aborted attempt carrying one is "ignored" (below): neither a
+# failure (no strike, no cooldown — ``record_rejected_compaction`` only fires on the would-grow path)
+# nor a skipped attempt (work was attempted and refused). ``insufficient_messages`` is deliberately
+# EXCLUDED: on a 1500-message session it is a bug signal and stays failure-classed.
+_STRUCTURAL_NO_OP_CLASSES = frozenset({
+    "empty_post_handoff_window", "message_budget_unsatisfiable", "no_compressible_window",
+})
 _SPLIT_STATUSES = frozenset({
     "not_applicable", "in_place_committed", "rotated_committed", "failed_not_indexed", "aborted",
 })
@@ -60,6 +69,9 @@ _EXTRA_FAILURE_CLASSES = frozenset({
     "session_ownership_lost", "session_ownership_unreadable", "cooldown_state_unreadable", "empty_transcript",
     "summary_model_benched",
     "summarize_failed", "exchange_skipped", "defrag_failed", "stale_generation", "watermark_unavailable",
+    # Structural no-op class (see _STRUCTURAL_NO_OP_CLASSES): closed HERE, not in the shared-metrics
+    # contract, whose v4 schema mirrors COMPRESSION_FAILURE_CLASSES exactly.
+    "message_budget_unsatisfiable",
 })
 # An aborted attempt the compressor ran but deliberately did not commit; other aborts are failures.
 _ABORTED_CLASSES = frozenset({"would_grow", "no_progress", "commit_fence_cancelled"})
@@ -160,6 +172,10 @@ def _attempt_outcome(commit_status: Any, failure: str, history_rewritten: Any) -
         return "committed"
     if commit_status != "aborted":
         return commit_status if commit_status in _OUTCOMES else "other"
+    # A freshly-stamped structural no-op is "ignored": it survives the closed set (not "other"), stays
+    # on the ATTEMPT mark, and is neither a failure nor a skip.
+    if failure in _STRUCTURAL_NO_OP_CLASSES:
+        return "ignored"
     if failure in _skip_classes():
         return "skipped"
     return "aborted" if failure in _ABORTED_CLASSES else "failed"
