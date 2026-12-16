@@ -349,7 +349,11 @@ def _resolve_review_runtime(agent: Any, task_cfg: Optional[dict[str, Any]] = Non
     if not (task_provider and task_provider != "auto" and task_model) or (
         task_provider == (agent.provider or "") and task_model == (agent.model or "")  # same as parent
     ):
-        return parent
+        # E2 Pro-tier allowlist: a fork inheriting the parent's runtime has made no
+        # deliberate model choice, so Pro is downgraded unless the task is allowlisted.
+        # A task that named a concrete model (the routed branches below) passes unchanged.
+        from agent.pro_allowlist import maybe_apply_pro_allowlist
+        return maybe_apply_pro_allowlist(parent, "background_review")
     try:
         from hermes_cli.runtime_provider import resolve_runtime_provider
         rp = resolve_runtime_provider(
