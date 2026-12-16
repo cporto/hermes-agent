@@ -1,0 +1,174 @@
+"""The SPEC for the E1 per-session tripwire (red-first).
+
+E1 (cost-routing phase 2): the two worst 30d sessions were $9.03 + $6.91 with
+2,900+ messages each; the compressor's token threshold (50% of a 1M-token
+DeepSeek window = 500k tokens) never fired while dollars burned. This spec
+pins the new trigger dimensions on ContextCompressor.should_compress_info and
+the one-time spend warn at the turn preflight:
+
+  - should_compress_info(message_count=N, session_spend_usd=S): token trigger
+    unchanged when both kwargs are None/absent (byte-identical legacy contract).
+  - message trigger: message_count >= message_tripwire_limit (config, default
+    800; 0 disables) fires even when tokens are under threshold.
+  - spend trigger: session_spend_usd >= spend_tripwire_limit (config, default
+    6.0; 0 disables) fires even when tokens are under threshold, and re-arms
+    only after another spend_tripwire_limit dollars accrue (a meter, not a
+    once-ever latch: an in-place compaction does not zero session spend).
+  - All triggers still respect _automatic_compression_blocked() (cooldown,
+    structural backoff, breaker) exactly as the token trigger does.
+  - Spend warn: maybe_warn_session_spend(agent) emits ONE warning per session
+    at compression.tripwire_warn_cost_usd (default 3.0), latching on the agent;
+    session reset (new agent) re-arms it naturally.
+
+Run: cd ~/.hermes/hermes-agent && venv/bin/python -m pytest tests/agent/test_session_tripwire.py -q
+"""
+from __future__ import annotations
+
+import importlib
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(REPO))
+
+cc = importlib.import_module("agent.context_compressor")
+tcc = importlib.import_module("agent.turn_context_compaction")
+
+
+class _StubCompressor:
+    """Minimal double: the two new knobs + the guard the triggers must respect."""
+
+    def __init__(self, *, threshold_tokens=10_000, message_tripwire_limit=800,
+                 spend_tripwire_limit=6.0, blocked=False):
+        self.threshold_tokens = threshold_tokens
+        self.message_tripwire_limit = message_tripwire_limit
+        self.spend_tripwire_limit = spend_tripwire_limit
+        self.last_prompt_tokens = 0
+        self._blocked = blocked
+
+    def _automatic_compression_blocked(self, *, ignore_cooldown=False):
+        return self._blocked
+
+    def _compression_block_reason(self):
+        return "cooldown:60" if self._blocked else None
+
+    # The real implementation under test is mixed in below; tests call
+    # cc.ContextCompressor.should_compress_info bound onto this stub.
+    should_compress_info = cc.ContextCompressor.should_compress_info
+
+
+def _comp(**kw):
+    return _StubCompressor(**kw)
+
+
+# --- legacy contract: kwargs absent means token-only -----------------------------------
+
+def test_absent_kwargs_keeps_token_only_contract():
+    comp = _comp(threshold_tokens=10_000)
+    assert comp.should_compress_info(5_000) == (False, None)
+    assert comp.should_compress_info(10_000) == (True, None)
+    assert comp.should_compress_info(15_000)[0] is True
+    # Explicit Nones behave like absence.
+    assert comp.should_compress_info(5_000, message_count=None, session_spend_usd=None) == (False, None)
+
+
+def test_under_everything_is_false_with_kwargs():
+    comp = _comp(threshold_tokens=10_000, message_tripwire_limit=800, spend_tripwire_limit=6.0)
+    assert comp.should_compress_info(5_000, message_count=10, session_spend_usd=1.0) == (False, None)
+
+
+# --- message trigger --------------------------------------------------------------------
+
+def test_message_count_trigger_fires_under_token_threshold():
+    comp = _comp(threshold_tokens=10_000)
+    fired, reason = comp.should_compress_info(5_000, message_count=800)
+    assert fired is True and reason is None
+
+
+def test_message_trigger_disabled_at_zero():
+    comp = _comp(threshold_tokens=10_000, message_tripwire_limit=0)
+    assert comp.should_compress_info(5_000, message_count=100_000) == (False, None)
+
+
+def test_message_trigger_respects_block():
+    comp = _comp(threshold_tokens=10_000, blocked=True)
+    fired, reason = comp.should_compress_info(5_000, message_count=2_000)
+    assert fired is False
+    assert (reason or "").startswith("cooldown:")
+
+
+def test_message_trigger_after_compaction_re_arms_naturally():
+    comp = _comp(threshold_tokens=10_000)
+    assert comp.should_compress_info(5_000, message_count=900)[0] is True
+    # Compaction shrank the list: under the limit again, no trigger.
+    assert comp.should_compress_info(5_000, message_count=40)[0] is False
+
+
+# --- spend trigger ----------------------------------------------------------------------
+
+def test_spend_trigger_fires_under_token_threshold():
+    comp = _comp(threshold_tokens=10_000)
+    fired, reason = comp.should_compress_info(5_000, session_spend_usd=6.0)
+    assert fired is True and reason is None
+
+
+def test_spend_trigger_disabled_at_zero():
+    comp = _comp(threshold_tokens=10_000, spend_tripwire_limit=0.0)
+    assert comp.should_compress_info(5_000, session_spend_usd=500.0) == (False, None)
+
+
+def test_spend_meter_re_arms_after_another_limit_worth_of_spend():
+    comp = _comp(threshold_tokens=10_000, spend_tripwire_limit=6.0)
+    assert comp.should_compress_info(5_000, session_spend_usd=6.0)[0] is True
+    # In-place compaction does not zero session spend: right after firing, a
+    # small increment must NOT re-fire (a meter, not a once-ever latch).
+    assert comp.should_compress_info(5_000, session_spend_usd=6.5)[0] is False
+    # Another full limit's worth re-arms it.
+    assert comp.should_compress_info(5_000, session_spend_usd=12.0)[0] is True
+    assert comp.should_compress_info(5_000, session_spend_usd=13.0)[0] is False
+
+
+def test_spend_trigger_respects_block():
+    comp = _comp(threshold_tokens=10_000, blocked=True)
+    fired, reason = comp.should_compress_info(5_000, session_spend_usd=9.0)
+    assert fired is False
+    assert (reason or "").startswith("cooldown:")
+
+
+def test_token_trigger_still_wins_when_all_fire():
+    comp = _comp(threshold_tokens=10_000)
+    assert comp.should_compress_info(10_000, message_count=5_000, session_spend_usd=99.0)[0] is True
+
+
+# --- the one-time spend warn -------------------------------------------------------------
+
+class _WarnAgent:
+    def __init__(self, spend):
+        self.session_estimated_cost_usd = spend
+        self.warnings = []
+
+    def _emit_warning(self, message):
+        self.warnings.append(message)
+
+
+def test_spend_warn_fires_once_at_threshold():
+    agent = _WarnAgent(3.0)
+    tcc.maybe_warn_session_spend(agent)
+    assert len(agent.warnings) == 1
+    assert "$3.00" in agent.warnings[0] or "3.0" in agent.warnings[0]
+    # Latched: the next turn (same agent) stays silent.
+    tcc.maybe_warn_session_spend(agent)
+    assert len(agent.warnings) == 1
+
+
+def test_spend_warn_silent_under_threshold():
+    agent = _WarnAgent(2.99)
+    tcc.maybe_warn_session_spend(agent)
+    assert agent.warnings == []
+
+
+def test_spend_warn_threshold_zero_disables():
+    agent = _WarnAgent(99.0)
+    agent._tripwire_warn_cost_usd = 0.0
+    tcc.maybe_warn_session_spend(agent)
+    assert agent.warnings == []

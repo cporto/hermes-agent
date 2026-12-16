@@ -1364,6 +1364,22 @@ def _parse_compression_config(agent, _agent_cfg) -> CompressionSettings:
     # Opt-in idle compaction: compact up front when a session resumes after this many
     # seconds idle (0 = disabled). Consumed by build_turn_context().
     idle_compact_after_seconds = max(0, int(cfg.get("idle_compact_after_seconds", 0)))
+    # E1 per-session tripwires: forced compression below the token threshold when the
+    # session's message count crosses message_tripwire_limit (0 disables) or its spend
+    # meter crosses spend_tripwire_limit (0 disables); tripwire_warn_cost_usd is the
+    # one-time spend warn (0 disables). Negatives are disabled, like 0.
+    message_tripwire_limit = max(
+        0, _parse_config_int(
+            cfg.get("message_tripwire_limit", cfg_get(DEFAULT_CONFIG, "compression", "message_tripwire_limit")),
+            cfg_get(DEFAULT_CONFIG, "compression", "message_tripwire_limit"),
+        )
+    )
+    spend_tripwire_limit = max(0.0, float(
+        cfg.get("spend_tripwire_limit", cfg_get(DEFAULT_CONFIG, "compression", "spend_tripwire_limit")) or 0.0
+    ))
+    tripwire_warn_cost_usd = max(0.0, float(
+        cfg.get("tripwire_warn_cost_usd", cfg_get(DEFAULT_CONFIG, "compression", "tripwire_warn_cost_usd")) or 0.0
+    ))
     return CompressionSettings(
         threshold=threshold,
         autoraise_notice_enabled=autoraise_notice_enabled,
@@ -1412,6 +1428,9 @@ def _parse_compression_config(agent, _agent_cfg) -> CompressionSettings:
         codex_responses_compact_threshold=compact_threshold,
         idle_compact_after_seconds=idle_compact_after_seconds,
         prepare_ahead=is_truthy_value(cfg.get("prepare_ahead"), default=False),
+        message_tripwire_limit=message_tripwire_limit,
+        spend_tripwire_limit=spend_tripwire_limit,
+        tripwire_warn_cost_usd=tripwire_warn_cost_usd,
     )
 
 
@@ -1829,6 +1848,8 @@ def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_c
             proactive_prune_min_reclaim_tokens=cs.proactive_prune_min_reclaim,
             min_tail_user_messages=cs.min_tail_users, tail_mode=cs.tail_mode,
             custom_providers=_custom_providers,
+            message_tripwire_limit=cs.message_tripwire_limit,
+            spend_tripwire_limit=cs.spend_tripwire_limit,
         )
     _bind_session_state = getattr(agent.context_compressor, "bind_session_state", None)
     if callable(_bind_session_state):
@@ -1838,6 +1859,8 @@ def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_c
                                 **context_engine_persistence(_bind_session_state, persistence))
     agent.compression_enabled = cs.enabled
     agent.compression_in_place = cs.in_place
+    # One-time spend warn threshold for maybe_warn_session_spend (E1); 0 disables.
+    agent._tripwire_warn_cost_usd = cs.tripwire_warn_cost_usd
     _cc = agent.context_compressor
     # Micro-compaction has no pre-compress checkpoint hook; suppress it while the gate is
     # armed (mirrors native_compaction.py).

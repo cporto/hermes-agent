@@ -9,6 +9,7 @@ did and returns a ``CompactionOutcome``. Predicates/estimators that tests patch 
 
 from __future__ import annotations
 
+import inspect
 import logging
 import time
 from dataclasses import dataclass
@@ -277,6 +278,80 @@ def _codex_native_auto_compaction(agent: Any) -> bool:
     )
 
 
+def maybe_warn_session_spend(agent: Any) -> None:
+    """One-time per-session spend warn (E1): emit once when session spend crosses
+    ``agent._tripwire_warn_cost_usd`` (default 3.0; 0 disables). Latches on the agent, so a
+    session reset (new agent) re-arms it naturally. Warn-only: never gates or blocks."""
+    limit = getattr(agent, "_tripwire_warn_cost_usd", 3.0)
+    if not limit or limit <= 0:
+        return
+    spend = float(getattr(agent, "session_estimated_cost_usd", 0.0) or 0.0)
+    if spend < limit:
+        return
+    if getattr(agent, "_tripwire_spend_warned", False):
+        return
+    agent._tripwire_spend_warned = True
+    try:
+        agent._emit_warning(
+            f"Session spend ${spend:.2f} crossed the ${limit:.2f} tripwire — "
+            "consider /new to start a fresh session (long prefixes keep costing on every call).")
+    except Exception:
+        pass
+
+
+def _session_spend_usd(agent: Any) -> float:
+    """Session spend for the E1 tripwire consult (test doubles may lack the attr)."""
+    return float(getattr(agent, "session_estimated_cost_usd", 0.0) or 0.0)
+
+
+def _should_compress_with_tripwires(
+    compressor: Any, tokens: int, message_count: int, session_spend_usd: float,
+) -> bool:
+    """Consult ``should_compress`` with the E1 tripwire kwargs when the engine's signature
+    accepts them; older engines (and plugin doubles) keep the token-only call. Fail-soft."""
+    fn = getattr(compressor, "should_compress", None)
+    if not callable(fn):
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+        accepts = "message_count" in params or "session_spend_usd" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts = False
+    if accepts:
+        return bool(fn(tokens, message_count=message_count, session_spend_usd=session_spend_usd))
+    return bool(fn(tokens))
+
+
+def _log_tripwire_fire(
+    compressor: Any, tokens: int, message_count: int, session_spend_usd: float,
+    session_id: Optional[str] = None,
+) -> None:
+    """One info line naming the E1 tripwire that fired below the token threshold. Fail-soft."""
+    try:
+        if tokens >= compressor.threshold_tokens:
+            return
+        line = None
+        if (
+            message_count is not None
+            and getattr(compressor, "message_tripwire_limit", 0) > 0
+            and message_count >= compressor.message_tripwire_limit
+        ):
+            line = f"Tripwire: {message_count} messages >= limit {compressor.message_tripwire_limit}"
+        elif (
+            session_spend_usd is not None
+            and getattr(compressor, "spend_tripwire_limit", 0) > 0
+            and session_spend_usd >= compressor.spend_tripwire_limit
+        ):
+            line = (f"Tripwire: session spend ${session_spend_usd:.2f} >= "
+                    f"${compressor.spend_tripwire_limit:.2f}")
+        if line:
+            logger.info("%s (session %s)", line, session_id or "none")
+    except Exception:
+        pass
+
+
 def _preflight_compression(
     agent: Any, out: CompactionOutcome, system_message: Optional[str], user_message: Any,
     effective_task_id: str,
@@ -290,6 +365,8 @@ def _preflight_compression(
     if not agent.compression_enabled:
         _rearm_uncompressed_overflow_warn(agent, out.messages, out.active_system_prompt)
         return
+    # One-time spend warn (E1): warn-only, never gates the compression consult below.
+    maybe_warn_session_spend(agent)
     _compressor = agent.context_compressor
     # A structural no-op ("nothing eligible among N messages") is a verdict about that transcript;
     # the gateway daemon keeps this compressor across turns, so a grown transcript re-arms it.
@@ -358,7 +435,14 @@ def _preflight_compression(
             getattr(agent, "codex_app_server_auto_compaction", "native"),
         )
     else:
-        _should_compress_now = _compressor.should_compress(_preflight_tokens)
+        _should_compress_now = _should_compress_with_tripwires(
+            _compressor, _preflight_tokens, len(out.messages), _session_spend_usd(agent),
+        )
+        if _should_compress_now:
+            _log_tripwire_fire(
+                _compressor, _preflight_tokens, len(out.messages), _session_spend_usd(agent),
+                agent.session_id,
+            )
         if not _should_compress_now:
             _compress_block_reason = _blocked_compress_reason(_compressor, _preflight_tokens)
     if _should_compress_now:
@@ -372,7 +456,14 @@ def _preflight_compression(
             _grown = None
         if _grown:
             _apply_grown_window(agent, _compressor, _grown)
-            _should_compress_now = _compressor.should_compress(_preflight_tokens)
+            _should_compress_now = _should_compress_with_tripwires(
+                _compressor, _preflight_tokens, len(out.messages), _session_spend_usd(agent),
+            )
+            if _should_compress_now:
+                _log_tripwire_fire(
+                    _compressor, _preflight_tokens, len(out.messages), _session_spend_usd(agent),
+                    agent.session_id,
+                )
     if _should_compress_now:
         _run_preflight_passes(
             agent, out, _compressor, _preflight_tokens, system_message, effective_task_id

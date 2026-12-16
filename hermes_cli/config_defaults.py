@@ -578,6 +578,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # lower of the ratio threshold and this count. Clamped to the model's context length.
         # Off by default: no single count suits windows from 64K to 1M+, so the ratio decides.
         "threshold_tokens": None,
+        # E1 per-session tripwires: force compression below the token threshold when the
+        # session's message count crosses message_tripwire_limit (0 disables) or the session
+        # spend meter crosses spend_tripwire_limit (0 disables; the meter re-arms one limit's
+        # worth after each unblocked fire). Large-window models can burn many dollars without
+        # ever reaching threshold_tokens, so these fire on burn, not on size.
+        "message_tripwire_limit": 800,
+        "spend_tripwire_limit": 6.0,
+        # One-time per-session spend warn at this many dollars (0 disables); latches per
+        # session and re-arms on /new (a fresh agent). Warn-only: never blocks a turn.
+        "tripwire_warn_cost_usd": 3.0,
         # "progress_notices": False,    # opt-in (#52995): when True, routine compression
         "target_ratio": 0.20,         # fraction of threshold to preserve as recent tail
         # tail_mode: "lean" = clamped 2.5%-of-window tail (10K floor / 25K cap) plus chunked

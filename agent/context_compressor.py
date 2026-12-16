@@ -2682,6 +2682,7 @@ class ContextCompressor(
         proactive_prune_tokens: int = 0, proactive_prune_min_result_chars: int = 8000,
         proactive_prune_min_reclaim_tokens: int = 4096, min_tail_user_messages: int = 1, tail_mode: str = "lean",
         custom_providers: list | None = None,
+        message_tripwire_limit: int = 0, spend_tripwire_limit: float = 0.0,
     ):
         self.model, self.base_url, self.api_key, self.provider, self.api_mode = model, base_url, api_key, provider, api_mode
         # "lean" = small clamped tail + verbatim-user summary section; "legacy" = 0.20*window tail.
@@ -2700,6 +2701,13 @@ class ContextCompressor(
         # Aux summariser window installed by the feasibility probe; None until it runs.
         self._aux_context_ceiling: int | None = None
         self.protect_first_n, self.protect_last_n = protect_first_n, protect_last_n
+        # E1 per-session tripwires: forced compression below the token threshold by message
+        # count or by a re-arming spend meter. 0 disables each (construction paths that do not
+        # plumb them keep the token-only contract). _next_spend_tripwire is the meter: the
+        # spend at which the NEXT spend fire is due (None = no limit configured yet).
+        self.message_tripwire_limit = max(0, int(message_tripwire_limit or 0))
+        self.spend_tripwire_limit = max(0.0, float(spend_tripwire_limit or 0.0))
+        self._next_spend_tripwire = self.spend_tripwire_limit if self.spend_tripwire_limit > 0 else None
         # Proactive prune runs independently of the full-compression trigger. 0 = disabled.
         self.proactive_prune_tokens = int(proactive_prune_tokens or 0)
         # Floor at 200 chars: below that a summary can exceed what it replaces and pass 2 re-summarizes
@@ -2865,19 +2873,55 @@ class ContextCompressor(
             return False
         return not self._provider_omits_usage
 
-    def should_compress(self, prompt_tokens: int | None = None) -> bool:
+    def should_compress(self, prompt_tokens: int | None = None, message_count: int | None = None,
+                        session_spend_usd: float | None = None) -> bool:
         """True when compression should run now (anti-thrash included; see :meth:`should_compress_info` for the reason)."""
-        return self.should_compress_info(prompt_tokens)[0]
+        return self.should_compress_info(
+            prompt_tokens, message_count=message_count, session_spend_usd=session_spend_usd,
+        )[0]
 
-    def should_compress_info(self, prompt_tokens: int | None = None) -> tuple[bool, str | None]:
+    def should_compress_info(self, prompt_tokens: int | None = None, message_count: int | None = None,
+                             session_spend_usd: float | None = None) -> tuple[bool, str | None]:
         """Return ``(should_compress, reason)``.
         ``reason`` is None unless compression is needed but blocked: ``"cooldown:<seconds>"`` or
-        ``"ineffective"``. Callers should surface a warning when it is non-None."""
+        ``"ineffective"``. Callers should surface a warning when it is non-None.
+
+        Two optional per-session tripwires (E1) fire below the token threshold, where the
+        50%-of-window token trigger never does on large-window models while dollars burn:
+        ``message_count >= message_tripwire_limit`` (0 disables; suppressed below the
+        protect_first_n + protect_last_n + 10 no-op floor, where compress() would do nothing),
+        and a spend meter, ``session_spend_usd >= _next_spend_tripwire`` (0 disables). The
+        meter re-arms one ``spend_tripwire_limit`` after each UNBLOCKED fire — an in-place
+        compaction does not zero session spend, so a meter (not a once-ever latch) is what
+        stops a fire on every turn; a BLOCKED fire does not advance it, so the next turn
+        re-consults. Both kwargs absent/None keeps the token-only contract byte-identical."""
         tokens = prompt_tokens if prompt_tokens is not None else self.last_prompt_tokens
-        if tokens < self.threshold_tokens:
+        if tokens >= self.threshold_tokens:
+            if self._automatic_compression_blocked():
+                return False, self._compression_block_reason() or "blocked"
+            return True, None
+        message_fire = (
+            message_count is not None
+            and getattr(self, "message_tripwire_limit", 0) > 0
+            and message_count >= self.message_tripwire_limit
+            and message_count > (getattr(self, "protect_first_n", 0) or 0)
+            + (getattr(self, "protect_last_n", 0) or 0) + 10
+        )
+        spend_fire = False
+        if session_spend_usd is not None and getattr(self, "spend_tripwire_limit", 0) > 0:
+            # Lazy-init meter: doubles and older instances may predate __init__'s arm.
+            _next_spend = getattr(self, "_next_spend_tripwire", None)
+            if _next_spend is None:
+                _next_spend = self.spend_tripwire_limit
+                self._next_spend_tripwire = _next_spend
+            spend_fire = session_spend_usd >= _next_spend
+        if not (message_fire or spend_fire):
             return False, None
         if self._automatic_compression_blocked():
+            # Blocked: do NOT advance the meter — the next turn re-consults.
             return False, self._compression_block_reason() or "blocked"
+        if spend_fire:
+            self._next_spend_tripwire = session_spend_usd + self.spend_tripwire_limit
         return True, None
 
     def _compression_block_reason(self, *, ignore_cooldown: bool = False) -> str | None:
