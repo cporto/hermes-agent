@@ -9,6 +9,7 @@ import hashlib
 import ipaddress
 import json
 import logging
+import math
 import re
 import threading
 import time
@@ -865,13 +866,96 @@ def _normalize_token_rates(pricing: dict[str, Any], unit: Any) -> dict[str, Any]
     return pricing
 
 
+def _normalize_opencode_hour(value: Any) -> Optional[str]:
+    """A multiplier hour bound as a zero-padded "HH:MM" string, or None if unusable.
+    Live rate cards ship zero-padded strings; whole int/float hours (e.g. ``1``) are tolerated."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return f"{int(value):02d}:00" if 0 <= value < 24 else None
+    if isinstance(value, str):
+        parts = value.split(":")
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            hour, minute = int(parts[0]), int(parts[1])
+            if hour < 24 and minute < 60:
+                return f"{hour:02d}:{minute:02d}"
+    return None
+
+
+def _opencode_hour_windows(when: dict[str, Any]) -> list[list[str]]:
+    """UTC hour windows from ``when`` in either vendor shape: the live nested
+    ``any[i].all[j].utc_hours.{gte,lt}`` groups, or a direct ``utc_hours.{gte,lt}``.
+    Returns ``[[gte, lt], ...]`` (JSON-safe for the metadata caches); malformed
+    windows are skipped so a bad entry can never break rate extraction."""
+    def bound(container: Any, key: str) -> Optional[str]:
+        return _normalize_opencode_hour(container.get(key)) if isinstance(container, dict) else None
+
+    windows: list[list[str]] = []
+    groups = when.get("any")
+    sources = [group.get("all") for group in groups if isinstance(group, dict)] if isinstance(groups, list) else []
+    sources.append([when])  # tolerate a direct when.utc_hours alongside/without the any/all nesting
+    for conditions in sources:
+        if not isinstance(conditions, list):
+            continue
+        gte, lt = None, None
+        for condition in conditions:
+            hours = condition.get("utc_hours") if isinstance(condition, dict) else None
+            if not isinstance(hours, dict):
+                continue
+            gte = bound(hours, "gte") or gte
+            lt = bound(hours, "lt") or lt
+        if gte is not None and lt is not None:
+            windows.append([gte, lt])
+    return windows
+
+
+def _parse_opencode_multipliers(cost: dict[str, Any]) -> list[dict[str, Any]]:
+    """Normalize OpenCode /models ``cost.multipliers`` (peak-hour rate card) into a
+    JSON-serializable form for capture-time evaluation by usage_pricing. Entries
+    without a positive finite factor are skipped; extraction itself never applies
+    any factor — the rates stay list rates."""
+    raw = cost.get("multipliers")
+    if not isinstance(raw, list):
+        return []
+    normalized: list[dict[str, Any]] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            factor = float(entry.get("factor"))
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(factor) or factor <= 0:
+            continue
+        item: dict[str, Any] = {"factor": factor}
+        when = entry.get("when")
+        if isinstance(when, dict):
+            parsed_when: dict[str, Any] = {}
+            days = when.get("utc_days")
+            if isinstance(days, dict):
+                in_days = days.get("in")
+                if isinstance(in_days, (list, tuple, set)):
+                    names = sorted({str(d).lower()[:3] for d in in_days if isinstance(d, str) and d})
+                    if names:
+                        parsed_when["utc_days"] = names
+            windows = _opencode_hour_windows(when)
+            if windows:
+                parsed_when["utc_hours"] = windows
+            if parsed_when:
+                item["when"] = parsed_when
+        normalized.append(item)
+    return normalized
+
+
 def _extract_pricing(payload: dict[str, Any]) -> dict[str, Any]:
     def _per_token(source: dict[str, Any], fields: dict[str, str], scale) -> dict[str, Any]:
         # Provider $/MTok (or Novita's 1/10_000-$ per M) -> per-token strings, the same path usage_pricing uses for OpenRouter.
         return {target: str(scale(float(source[key]))) for target, key in fields.items() if source.get(key) is not None}
     # OpenCode /models nests rates under ``cost.text`` in $/MTok: ``input.price`` (plus an
-    # optional ``input.cache.read``) and ``output.price``. The /models ``multipliers``
-    # peak-hour field stays out of scope on purpose: extraction prices the list rate only.
+    # optional ``input.cache.read``) and ``output.price``. Rates are extracted LIST-only;
+    # the /models ``cost.multipliers`` peak-hour entries are parsed here into a normalized
+    # ``pricing["multipliers"]`` (see _parse_opencode_multipliers) and evaluated later,
+    # at capture time, by usage_pricing.
     cost = payload.get("cost")
     text = cost.get("text") if isinstance(cost, dict) else None
     if isinstance(text, dict):
@@ -888,6 +972,9 @@ def _extract_pricing(payload: dict[str, Any]) -> dict[str, Any]:
                 opencode_pricing["cache_read"] = float(cache["read"])
         except (TypeError, ValueError):
             return {}
+        multipliers = _parse_opencode_multipliers(cost)
+        if multipliers:
+            opencode_pricing["multipliers"] = multipliers
         # "per_1m_tokens" IS a registered _PRICING_UNIT_DIVISORS key: $/MTok -> per-token.
         return _normalize_token_rates(opencode_pricing, "per_1m_tokens")
     novita_fields = {"prompt": "input_token_price_per_m", "completion": "output_token_price_per_m"}

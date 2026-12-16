@@ -15,6 +15,20 @@ from contextlib import suppress
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List
 
+
+def _peak_capture_at() -> Any:
+    """Arrival-time ``datetime`` for capture-time peak-hour pricing on the Codex
+    app-server wire (Hermes does not own its request timing, so arrival is the best
+    available instant; boundary calls carry a minutes-level error). Omitted (None)
+    means list-rate pricing — never an exception path."""
+    try:
+        from datetime import UTC, datetime
+
+        return datetime.now(UTC)
+    except Exception:  # health: allow BLE001 -- list-rate pricing beats no pricing
+        return None
+
+
 from agent.display import redact_tool_args_for_display
 from agent.reasoning_summaries import redact_reasoning_fields
 from agent.redact import redact_sensitive_text
@@ -212,6 +226,7 @@ def _record_codex_app_server_usage(agent, turn, messages=None) -> dict[str, Any]
         setattr(agent, f"session_{key}", getattr(agent, f"session_{key}") + value)
     cost_result = estimate_usage_cost(
         agent.model, canonical_usage, provider=agent.provider, base_url=agent.base_url, api_key=getattr(agent, "api_key", ""),
+        at=_peak_capture_at(),
     )
     cost_usd = float(cost_result.amount_usd) if cost_result.amount_usd is not None else None
     if cost_usd is not None:

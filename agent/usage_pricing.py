@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 from dataclasses import dataclass, fields, replace
 from datetime import datetime, timezone, UTC
@@ -574,8 +575,86 @@ def _openrouter_pricing_entry(route: BillingRoute) -> Optional[PricingEntry]:
     )
 
 
+def _peak_pricing_disabled() -> bool:
+    """HERMES_NO_PEAK_PRICING kill switch: any non-empty value other than 0/false disables
+    capture-time peak-hour multiplier evaluation."""
+    flag = os.environ.get("HERMES_NO_PEAK_PRICING", "")
+    return bool(flag) and flag.strip().lower() not in {"0", "false"}
+
+
+def _hour_in_window(now: tuple[int, int], window: Any) -> bool:
+    """Zero-padded "HH:MM" bounds compare like clock strings, but robustness first:
+    compare as (hour, minute) int tuples. Malformed windows never match."""
+    if not isinstance(window, (list, tuple)) or len(window) != 2:
+        return False
+
+    def hm(value: Any) -> Optional[tuple[int, int]]:
+        try:
+            hour, minute = str(value).split(":", 1)
+            return (int(hour), int(minute))
+        except (TypeError, ValueError):
+            return None
+
+    gte, lt = hm(window[0]), hm(window[1])
+    return gte is not None and lt is not None and gte <= now < lt
+
+
+def _peak_multiplier_factor(pricing: dict[str, Any], at: datetime) -> Decimal:
+    """Product of the factors of the parsed ``pricing["multipliers"]`` entries whose
+    ``when`` matches ``at`` (UTC day-name set + at-least-one UTC hour window). An
+    entry with neither restriction always matches; only a parsed list is reacted to,
+    so metadata without the key prices identically with any ``at``."""
+    multipliers = pricing.get("multipliers")
+    if not isinstance(multipliers, list):
+        return Decimal(1)
+    utc = at.astimezone(UTC)
+    day = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")[utc.weekday()]
+    now = (utc.hour, utc.minute)
+    product = Decimal(1)
+    for entry in multipliers:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            factor = Decimal(str(entry.get("factor")))
+        except Exception:  # health: allow BLE001 -- a bad factor is skipped, not fatal
+            continue
+        if not factor.is_finite() or factor <= 0:
+            continue
+        when = entry.get("when")
+        if isinstance(when, dict):
+            days = when.get("utc_days")
+            if isinstance(days, (list, tuple, set)) and day not in days:
+                continue
+            windows = when.get("utc_hours")
+            if isinstance(windows, (list, tuple)) and windows and not any(
+                _hour_in_window(now, window) for window in windows
+            ):
+                continue
+        product *= factor
+    return product
+
+
+def _apply_peak_multipliers(entry: PricingEntry, pricing: dict[str, Any], at: Optional[datetime]) -> PricingEntry:
+    """Scale every non-None rate (per-million fields including the *_above tiers and
+    the per-request fee) by the matching peak factor, suffixing pricing_version.
+    List rates otherwise pass through untouched."""
+    if at is None or _peak_pricing_disabled():
+        return entry
+    factor = _peak_multiplier_factor(pricing, at)
+    if factor == 1:
+        return entry
+    rates = {f.name: value * factor for f in fields(PricingEntry)
+             if "cost_per_million" in f.name and (value := getattr(entry, f.name)) is not None}
+    if entry.request_cost is not None:
+        rates["request_cost"] = entry.request_cost * factor
+    # Compact suffix: an integral factor renders "2x", fractional keeps its digits ("1.5x").
+    factor_text = f"{factor.to_integral_value()}" if factor == factor.to_integral_value() else f"{factor.normalize():f}"
+    return replace(entry, **rates, pricing_version=f"{entry.pricing_version or ''}-peak-{factor_text}x")
+
+
 def _pricing_entry_from_metadata(
-    metadata: dict[str, dict[str, Any]], model_id: str, *, source_url: str, pricing_version: str
+    metadata: dict[str, dict[str, Any]], model_id: str, *, source_url: str, pricing_version: str,
+    at: Optional[datetime] = None,
 ) -> Optional[PricingEntry]:
     if model_id not in metadata:
         return None
@@ -607,7 +686,7 @@ def _pricing_entry_from_metadata(
     # and dropping it would under-count, so the whole entry is unknown.
     if "request" in rejected or (prompt is None and completion is None and request is None):
         return None
-    return PricingEntry(
+    entry = PricingEntry(
         input_cost_per_million=prompt, output_cost_per_million=completion,
         cache_read_cost_per_million=per_million("cache_read", "cached_prompt", "input_cache_read"),
         cache_write_cost_per_million=per_million("cache_write", "cache_creation", "input_cache_write"),
@@ -615,6 +694,7 @@ def _pricing_entry_from_metadata(
         request_cost=request, source="provider_models_api", source_url=source_url,
         pricing_version=pricing_version, fetched_at=_UTC_NOW(),
     )
+    return _apply_peak_multipliers(entry, pricing, at)
 
 
 
@@ -644,7 +724,7 @@ def _models_dev_pricing_entry(route: BillingRoute) -> Optional[PricingEntry]:
 
 def get_pricing_entry(
     model_name: str, provider: Optional[str] = None, base_url: Optional[str] = None,
-    api_key: Optional[str] = None,
+    api_key: Optional[str] = None, *, at: Optional[datetime] = None,
 ) -> Optional[PricingEntry]:
     route = resolve_billing_route(model_name, provider=provider, base_url=base_url)
     if route.billing_mode == "subscription_included":
@@ -659,7 +739,7 @@ def get_pricing_entry(
         entry = _pricing_entry_from_metadata(
             fetch_endpoint_model_metadata(route.base_url, api_key=api_key or ""), route.model,
             source_url=f"{route.base_url.rstrip('/')}/models",
-            pricing_version="openai-compatible-models-api",
+            pricing_version="openai-compatible-models-api", at=at,
         )
         if entry:
             return entry
@@ -801,6 +881,7 @@ def _unknown_cost(source: CostSource, *notes: str) -> CostResult:
 def estimate_usage_cost(
     model_name: str, usage: CanonicalUsage, *, provider: Optional[str] = None,
     base_url: Optional[str] = None, api_key: Optional[str] = None,
+    at: Optional[datetime] = None,
 ) -> CostResult:
     from providers import get_provider_profile
     profile = get_provider_profile(provider or '')
@@ -814,7 +895,7 @@ def estimate_usage_cost(
             pricing_version="included-route", notes=(_INCLUDED_NOTE,),
         )
 
-    entry = get_pricing_entry(model_name, provider=provider, base_url=base_url, api_key=api_key)
+    entry = get_pricing_entry(model_name, provider=provider, base_url=base_url, api_key=api_key, at=at)
     if route.provider == "anthropic" and _served_fast(usage):
         entry = _anthropic_fast_mode_entry(route.model)
         if not entry:

@@ -1041,6 +1041,7 @@ class PromptCacheWarmer:
             return get_pricing_entry(
                 agent.model, provider=agent.provider, base_url=agent.base_url,
                 api_key=getattr(agent, "api_key", ""),
+                at=_peak_now(),
             )
         except Exception:  # health: allow BLE001 -- unpriced means never warm; logged
             logger.debug("prompt cache warm pricing unavailable", exc_info=True)
@@ -1082,6 +1083,17 @@ class PromptCacheWarmer:
 
     def _prefix(self) -> str:
         return getattr(self.agent, "log_prefix", "") or ""
+
+
+def _peak_now() -> Any:
+    """Arrival-time ``datetime`` for peak-aware keep-alive economics; None on any
+    failure so the economics estimator keeps its never-raise contract."""
+    try:
+        from datetime import UTC, datetime
+
+        return datetime.now(UTC)
+    except Exception:  # health: allow BLE001 -- list-rate economics beats none
+        return None
 
 
 def _stable_prefix_tokens(api_kwargs: dict[str, Any], api_mode: str) -> int:

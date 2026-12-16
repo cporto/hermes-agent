@@ -22,6 +22,20 @@ from agent.usage_pricing import estimate_usage_cost, normalize_usage, with_serve
 logger = logging.getLogger("agent.conversation_loop")
 
 
+def _peak_capture_at(api_duration: float) -> dict[str, Any]:
+    """``{"at": request-start datetime}`` for capture-time peak-hour pricing: the
+    request STARTED ``api_duration`` seconds before its response arrived, and the
+    peak window is judged at request time. Any failure omits the kwarg entirely so
+    cost capture can never break over a timestamp."""
+    try:
+        from datetime import UTC, datetime, timedelta
+
+        started = datetime.now(UTC) - timedelta(seconds=max(0.0, float(api_duration or 0.0)))
+        return {"at": started}
+    except Exception:  # health: allow BLE001 -- list-rate pricing beats no pricing
+        return {}
+
+
 def add_session_usage(agent: Any, usage: Any, *, prompt_tokens: int, completion_tokens: int,
                       total_tokens: int) -> None:
     """Fold one reply's tokens into the agent's running session totals (the caller holds
@@ -305,6 +319,7 @@ def record_response_usage(
     cost_result = estimate_usage_cost(
         _agg_cost_model, _with_declared_write_tier(aggregator_usage, _cache_event), provider=_agg_cost_provider,
         base_url=_agg_cost_base_url, api_key=getattr(agent, "api_key", ""),
+        **_peak_capture_at(api_duration),
     )
     # Cost delta = aggregator + MoA advisor cost (already priced per-advisor at each
     # advisor's own model rate), so state.db's estimated_cost_usd matches the folded
