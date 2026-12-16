@@ -2,7 +2,7 @@
 
 from types import SimpleNamespace
 
-from agent import aux_accounting, usage_pricing
+from agent import aux_accounting
 
 
 def test_aux_cost_survives_config_reload_failure(monkeypatch):
@@ -17,7 +17,7 @@ def test_aux_cost_survives_config_reload_failure(monkeypatch):
         calls.append((model, usage, kwargs))
         return SimpleNamespace(amount_usd=0.125)
 
-    monkeypatch.setattr(usage_pricing, "estimate_usage_cost", estimate)
+    monkeypatch.setattr(aux_accounting, "estimate_usage_cost", estimate)
     rows = []
     db = SimpleNamespace(record_auxiliary_usage=lambda *args, **kwargs: rows.append(kwargs))
     token = aux_accounting.set_accounting_context(db, "session-1")
@@ -35,7 +35,9 @@ def test_aux_cost_survives_config_reload_failure(monkeypatch):
 
     assert len(calls) == 1
     assert calls[0][0] == "local-model"
-    assert calls[0][2] == {
+    kwargs = dict(calls[0][2])
+    assert kwargs.pop("at").tzinfo is not None  # peak-window-aware arrival-time pricing
+    assert kwargs == {
         "provider": "custom", "base_url": "http://127.0.0.1:47970/v1", "api_key": None,
     }
     assert len(rows) == 1
@@ -52,7 +54,7 @@ def test_aux_cost_survives_an_unavailable_config_backend(monkeypatch):
 
     monkeypatch.setattr("hermes_cli.config.load_config", unavailable_config)
     calls = []
-    monkeypatch.setattr(usage_pricing, "estimate_usage_cost",
+    monkeypatch.setattr(aux_accounting, "estimate_usage_cost",
                         lambda model, usage, **kw: calls.append(kw) or SimpleNamespace(amount_usd=0.125))
     rows = []
     db = SimpleNamespace(record_auxiliary_usage=lambda *args, **kwargs: rows.append(kwargs))
@@ -87,7 +89,7 @@ def _serving_vs_saved_route(monkeypatch, *, async_mode):
                         lambda *a, **k: ("custom", "qwen-lab", base, None, None))
     monkeypatch.setattr("agent.auxiliary_client._get_cached_client", lambda *a, **k: (client, "qwen-lab"))
     keys = []
-    monkeypatch.setattr(usage_pricing, "estimate_usage_cost", lambda model, usage, **kw: keys.append(kw["api_key"]) or
+    monkeypatch.setattr(aux_accounting, "estimate_usage_cost", lambda model, usage, **kw: keys.append(kw["api_key"]) or
                         SimpleNamespace(amount_usd=0.125 if kw["api_key"] == "serving-key-2222" else None))
     rows = []
     db = SimpleNamespace(record_auxiliary_usage=lambda *args, **kwargs: rows.append(kwargs))
@@ -133,7 +135,7 @@ def test_aux_pricing_mints_nothing_for_a_credential_source_client(monkeypatch):
     save_config({"model": {"default": "m", "provider": "custom", "base_url": "http://127.0.0.1:47970/v1",
                            "key_env": "LAB_LLAMA_KEY"}})
     keys = []
-    monkeypatch.setattr(usage_pricing, "estimate_usage_cost", lambda model, usage, **kw: keys.append(kw["api_key"]) or
+    monkeypatch.setattr(aux_accounting, "estimate_usage_cost", lambda model, usage, **kw: keys.append(kw["api_key"]) or
                         SimpleNamespace(amount_usd=None))
     token = aux_accounting.set_accounting_context(SimpleNamespace(record_auxiliary_usage=lambda *a, **k: None), "s")
     try:
@@ -201,7 +203,7 @@ def _priced_keys(monkeypatch, serving, base_url="http://127.0.0.1:47970/v1"):
     monkeypatch.setenv("LAB_LLAMA_KEY", "saved-key-1111")
     save_config({"model": {"default": "m", "provider": "custom", "base_url": base_url, "key_env": "LAB_LLAMA_KEY"}})
     keys = []
-    monkeypatch.setattr(usage_pricing, "estimate_usage_cost", lambda model, usage, **kw: keys.append(kw["api_key"]) or
+    monkeypatch.setattr(aux_accounting, "estimate_usage_cost", lambda model, usage, **kw: keys.append(kw["api_key"]) or
                         SimpleNamespace(amount_usd=None))
     token = aux_accounting.set_accounting_context(SimpleNamespace(record_auxiliary_usage=lambda *a, **k: None), "s")
     try:

@@ -59,7 +59,6 @@ def test_vision_route_fingerprints_the_local_server_with_the_configured_key(keye
 
 def test_aux_usage_pricing_lookup_sends_the_configured_key(keyed, monkeypatch):
     from agent import aux_accounting
-    from agent import usage_pricing
 
     seen = {}
 
@@ -67,7 +66,7 @@ def test_aux_usage_pricing_lookup_sends_the_configured_key(keyed, monkeypatch):
         seen.update(kwargs)
         return SimpleNamespace(amount_usd=None)
 
-    monkeypatch.setattr(usage_pricing, "estimate_usage_cost", estimate)
+    monkeypatch.setattr(aux_accounting, "estimate_usage_cost", estimate)
     db = SimpleNamespace(record_auxiliary_usage=lambda *a, **k: None)
     token = aux_accounting.set_accounting_context(db, "s1")
     try:
@@ -124,7 +123,6 @@ def test_the_vision_probe_key_order_with_a_matching_model_block(keyed, live_main
 
 def _record_aux_pricing_key(monkeypatch):
     from agent import aux_accounting
-    from agent import usage_pricing
 
     seen = {}
 
@@ -132,7 +130,7 @@ def _record_aux_pricing_key(monkeypatch):
         seen.update(kwargs)
         return SimpleNamespace(amount_usd=None)
 
-    monkeypatch.setattr(usage_pricing, "estimate_usage_cost", estimate)
+    monkeypatch.setattr(aux_accounting, "estimate_usage_cost", estimate)
     db = SimpleNamespace(record_auxiliary_usage=lambda *a, **k: None)
     token = aux_accounting.set_accounting_context(db, "s1")
     try:
@@ -141,6 +139,7 @@ def _record_aux_pricing_key(monkeypatch):
         aux_accounting.record_aux_usage(response, "title_generation", provider="custom", base_url=BASE)
     finally:
         aux_accounting.reset_accounting_context(token)
+    seen.pop("at", None)  # arrival-time pricing; asserted separately in the tier-2 spec
     return seen
 
 

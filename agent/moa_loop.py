@@ -26,6 +26,7 @@ from agent.message_metadata import DATA_USE
 from agent.moa_alternation import destination_key, is_role_alternation_rejection, merge_same_role_messages
 from agent.transports import get_transport
 from agent.usage_pricing import CanonicalUsage
+from datetime import UTC
 
 logger = logging.getLogger(__name__)
 
@@ -422,6 +423,7 @@ def _price_reference_response(
 ) -> tuple[Any, Any, str | None, str | None]:
     """Normalize a reference's usage with the slot's OWN provider/api_mode and price it
     at its own rate (hence fan-out cost is summed in dollars). Never raises."""
+    from datetime import datetime, timezone
     from agent.usage_pricing import estimate_usage_cost, normalize_usage
     usage = CanonicalUsage()
     raw_usage = getattr(response, "usage", None)
@@ -432,10 +434,27 @@ def _price_reference_response(
         cost = estimate_usage_cost(
             slot.get("model") or "", usage, provider=runtime.get("provider"),
             base_url=runtime.get("base_url"), api_key=runtime.get("api_key"),
+            at=datetime.now(UTC),
         )
         return usage, cost.amount_usd, cost.status, cost.source
     except Exception:  # pragma: no cover - defensive
         return usage, None, None, None
+
+
+def _estimate_slot_cost(slot: dict[str, Any], usage: Any) -> tuple[Any, Any, Any]:
+    """Price pre-normalized usage at a slot's own model/provider rate, at arrival time
+    (peak-aware, like every other capture site). Never raises."""
+    from datetime import datetime, timezone
+    from agent.usage_pricing import estimate_usage_cost
+    try:
+        cost = estimate_usage_cost(
+            slot.get("model") or "", usage, provider=slot.get("provider"),
+            base_url=slot.get("base_url"), api_key=slot.get("api_key"),
+            at=datetime.now(UTC),
+        )
+        return cost.amount_usd, cost.status, cost.source
+    except Exception:  # pragma: no cover - defensive
+        return None, None, None
 
 
 def _slot_request_headers(runtime: dict[str, Any], agent: Any = None) -> dict[str, str] | None:

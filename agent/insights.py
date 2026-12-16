@@ -5,7 +5,7 @@ import contextlib
 import json
 import time
 from collections import Counter, defaultdict
-from datetime import datetime
+from datetime import datetime, timezone, UTC
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -28,6 +28,16 @@ def _fmt_est_cost(est_cost: float) -> str:
     return format_cost_label(Decimal(str(est_cost)))
 
 
+def estimate_session_cost(model: str, input_tokens: int = 0, output_tokens: int = 0, cache_read: int = 0,
+                          cache_write: int = 0, provider: Optional[str] = None,
+                          base_url: Optional[str] = None) -> tuple[float, str]:
+    """Estimate the USD cost for a model/token tuple, priced at arrival time (peak-aware)."""
+    usage = CanonicalUsage(input_tokens, output_tokens, cache_read, cache_write)
+    result = estimate_usage_cost(model or "", usage, provider=provider, base_url=base_url,
+                                 at=datetime.now(UTC))
+    return float(result.amount_usd or 0.0), result.status
+
+
 def _estimate_cost(session_or_model: dict[str, Any] | str, input_tokens: int = 0, output_tokens: int = 0, *, cache_read_tokens: int = 0,
                    cache_write_tokens: int = 0, provider: Optional[str] = None, base_url: Optional[str] = None) -> tuple[float, str]:
     """Estimate the USD cost for a session row or a model/token tuple."""
@@ -36,11 +46,11 @@ def _estimate_cost(session_or_model: dict[str, Any] | str, input_tokens: int = 0
         model = s.get("model") or ""
         usage = CanonicalUsage(**{k: s.get(k) or 0 for k in _TOKEN_KEYS})
         provider, base_url = s.get("billing_provider"), s.get("billing_base_url")
-    else:
-        model = session_or_model or ""
-        usage = CanonicalUsage(input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
-    result = estimate_usage_cost(model, usage, provider=provider, base_url=base_url)
-    return float(result.amount_usd or 0.0), result.status
+        result = estimate_usage_cost(model, usage, provider=provider, base_url=base_url)
+        return float(result.amount_usd or 0.0), result.status
+    return estimate_session_cost(session_or_model or "", input_tokens, output_tokens,
+                                 cache_read_tokens, cache_write_tokens,
+                                 provider=provider, base_url=base_url)
 
 
 def _bar_chart(values: list[int], max_width: int = 20) -> list[str]:

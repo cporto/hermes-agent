@@ -48,6 +48,7 @@ import logging
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, List, Optional, Tuple
+from datetime import UTC
 
 logger = logging.getLogger(__name__)
 
@@ -137,21 +138,29 @@ def _normalized_usage(agent: Any, response: Any, what: str) -> Any:
         return None
 
 
-def _estimate_attempt_cost(agent: Any, response: Any) -> Optional[Decimal]:
-    """Best-effort USD estimate for one attempt. None when unknown."""
-    canonical = _normalized_usage(agent, response, "cost estimation")
-    if canonical is None:
-        return None
+def _estimate_canonical_cost(agent: Any, canonical: Any) -> Optional[Decimal]:
+    """Best-effort USD estimate for an already-normalized usage, priced at arrival time
+    (peak-aware, like every other capture site). None when unknown."""
     try:
+        from datetime import datetime, timezone
         from agent.usage_pricing import estimate_usage_cost
         result = estimate_usage_cost(
             getattr(agent, "model", "") or "", canonical, provider=getattr(agent, "provider", None),
             base_url=getattr(agent, "base_url", None), api_key=getattr(agent, "api_key", None),
+            at=datetime.now(UTC),
         )
     except Exception:
         logger.debug("empty-guard: cost estimation failed", exc_info=True)
         return None
     return getattr(result, "amount_usd", None)
+
+
+def _estimate_attempt_cost(agent: Any, response: Any) -> Optional[Decimal]:
+    """Best-effort USD estimate for one attempt. None when unknown."""
+    canonical = _normalized_usage(agent, response, "cost estimation")
+    if canonical is None:
+        return None
+    return _estimate_canonical_cost(agent, canonical)
 
 
 def _zero_output(agent: Any, response: Any) -> tuple:

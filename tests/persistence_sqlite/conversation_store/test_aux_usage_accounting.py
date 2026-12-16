@@ -228,14 +228,13 @@ class TestAmbientAccountingContext:
         from unittest.mock import MagicMock
 
         import persistence_assembly
-        from agent import usage_pricing
         from agent.aux_accounting import (
             record_aux_usage,
             reset_accounting_context,
             set_accounting_context,
         )
 
-        monkeypatch.setattr(usage_pricing, "estimate_usage_cost",
+        monkeypatch.setattr("agent.aux_accounting.estimate_usage_cost",
                             lambda *a, **k: SimpleNamespace(amount_usd=0.0125))
         response = _mk_response(model="aux-m")
         response.usage.prompt_tokens_details = SimpleNamespace(cached_tokens=30)

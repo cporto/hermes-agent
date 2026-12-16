@@ -367,7 +367,22 @@ def _should_compress_with_tripwires(
             return False
     if trigger == "spend":
         spend_limit = float(getattr(agent, "_tripwire_spend_limit", 0.0) or 0.0)
+        pre_fire_meter = getattr(agent, "_tripwire_spend_meter_next", None)
         agent._tripwire_spend_meter_next = session_spend_usd + spend_limit
+        # F7-lite escalation: a SECOND-or-later meter fire (pre-fire meter already past the
+        # initial limit) means the same session has re-armed before — compaction reclaims
+        # context but dollars keep accruing. One latched warning per session; the first fire
+        # (lazy meter at the limit itself) is silent, as is every later fire once latched.
+        if pre_fire_meter is not None and pre_fire_meter > spend_limit \
+                and not getattr(agent, "_tripwire_rotation_warned", False):
+            agent._tripwire_rotation_warned = True
+            try:
+                agent._emit_warning(
+                    f"Session spend crossed ${session_spend_usd:.2f} (second spend-meter "
+                    "fire) — consider /new to start a fresh session; compaction reclaims "
+                    "context but dollars keep accruing on the same session.")
+            except Exception:
+                pass
     if trigger == "messages":
         detail = (f"{message_count} messages >= "
                   f"limit {int(getattr(agent, '_tripwire_message_limit', 0) or 0)}")

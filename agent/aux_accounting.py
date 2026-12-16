@@ -13,7 +13,10 @@ from __future__ import annotations
 import logging
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import datetime, timezone, UTC
 from typing import Any, Optional
+
+from agent.usage_pricing import estimate_usage_cost
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +109,26 @@ def main_endpoint_pricing_key(base_url: Optional[str]) -> Optional[str]:
         return None
 
 
+def _estimate_response_cost(
+    response: Any, usage: Any, *, provider: Optional[str] = None,
+    base_url: Optional[str] = None, serving: Optional[ServingCredential] = None,
+) -> Optional[float]:
+    """Best-effort USD estimate for one aux response, priced at arrival time (peak-aware).
+
+    Fail-soft: None when pricing is unavailable. ``at`` is the arrival-time approximation
+    the other capture sites (turn_usage, codex_runtime, cache warmer) already use."""
+    model = str(getattr(response, "model", "") or "") or "unknown"
+    try:
+        cost = estimate_usage_cost(model, usage, provider=provider, base_url=base_url,
+                                   api_key=_pricing_api_key(base_url, serving),
+                                   at=datetime.now(UTC))
+        if cost.amount_usd is not None:
+            return float(cost.amount_usd)
+    except Exception:
+        logger.debug("Aux usage cost estimation failed", exc_info=True)
+    return None
+
+
 def record_aux_usage(
     response: Any, task: Optional[str], *, provider: Optional[str] = None,
     base_url: Optional[str] = None, serving: Optional[ServingCredential] = None,
@@ -129,7 +152,7 @@ def record_aux_usage(
         if raw_usage is None:
             return
 
-        from agent.usage_pricing import estimate_usage_cost, normalize_usage, with_served_service_tier
+        from agent.usage_pricing import normalize_usage, with_served_service_tier
 
         usage = with_served_service_tier(normalize_usage(raw_usage, provider=provider), response)
         if not (
@@ -139,14 +162,8 @@ def record_aux_usage(
         ):
             return
         model = str(getattr(response, "model", "") or "") or "unknown"
-        estimated_cost = None
-        try:
-            cost = estimate_usage_cost(model, usage, provider=provider, base_url=base_url,
-                                       api_key=_pricing_api_key(base_url, serving))
-            if cost.amount_usd is not None:
-                estimated_cost = float(cost.amount_usd)
-        except Exception:
-            logger.debug("Aux usage cost estimation failed", exc_info=True)
+        estimated_cost = _estimate_response_cost(response, usage, provider=provider,
+                                                 base_url=base_url, serving=serving)
         # Inside a Relay-driven tool callback the thread runs Relay's loop; a worker store refuses
         # synchronous RPC there (#139029).
         from agent.runtime_session_store import call_off_event_loop
