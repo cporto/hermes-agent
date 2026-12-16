@@ -905,8 +905,71 @@ def _opencode_hour_windows(when: dict[str, Any]) -> list[list[str]]:
             gte = bound(hours, "gte") or gte
             lt = bound(hours, "lt") or lt
         if gte is not None and lt is not None:
-            windows.append([gte, lt])
+            if gte > lt:
+                # Wrap-around (e.g. 22:00->02:00): evaluate as two windows; "24:00"
+                # parses in _hour_in_window as (24, 0).
+                windows.append([gte, "24:00"])
+                windows.append(["00:00", lt])
+            else:
+                windows.append([gte, lt])
     return windows
+
+
+_WEEKDAY_DAYS = ("mon", "tue", "wed", "thu", "fri")
+_WEEKEND_DAYS = ("sat", "sun")
+_ALL_DAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+_ALL_DAY_TRIGRAMS = frozenset(_ALL_DAY_NAMES)
+
+
+def _expand_opencode_days(in_days):
+    """Normalize ``utc_days.in`` tokens into day-name trigrams.
+
+    Returns ``(names, drop_entry)``: an empty ``names`` with ``drop_entry`` False means the
+    day restriction is dropped entirely (a semantic every-day token), while ``drop_entry``
+    True means the whole multiplier entry must be skipped — an unknown day token can never
+    match, so shipping the entry would silently under-bill a shaped rate.
+    """
+    names: set[str] = set()
+    applies_every_day = False
+    for token in in_days:
+        if not isinstance(token, str):
+            logger.debug("opencode multiplier entry dropped: non-string utc_days token %r", token)
+            return set(), True
+        token = token.strip().lower()
+        if token in {"weekday", "weekdays"}:
+            names.update(_WEEKDAY_DAYS)
+        elif token in {"weekend", "weekends"}:
+            names.update(_WEEKEND_DAYS)
+        elif token in {"daily", "everyday", "all"}:
+            applies_every_day = True
+        elif token[:3] in _ALL_DAY_TRIGRAMS:
+            names.add(token[:3])
+        else:
+            logger.debug("opencode multiplier entry dropped: unknown utc_days token %r", token)
+            return set(), True
+    if applies_every_day:
+        names.clear()
+    return names, False
+
+
+def _opencode_day_tokens(when: dict[str, Any]) -> list[str]:
+    """``utc_days.in`` tokens from ``when``: the direct ``utc_days`` plus the nested
+    ``any[i].all[j].utc_days`` groups (mirrors _opencode_hour_windows' sources)."""
+    tokens: list[str] = []
+    days = when.get("utc_days")
+    if isinstance(days, dict) and isinstance(days.get("in"), (list, tuple, set)):
+        tokens.extend(days["in"])
+    groups = when.get("any")
+    if isinstance(groups, list):
+        for group in groups:
+            conditions = group.get("all") if isinstance(group, dict) else None
+            if not isinstance(conditions, list):
+                continue
+            for condition in conditions:
+                d = condition.get("utc_days") if isinstance(condition, dict) else None
+                if isinstance(d, dict) and isinstance(d.get("in"), (list, tuple, set)):
+                    tokens.extend(d["in"])
+    return tokens
 
 
 def _parse_opencode_multipliers(cost: dict[str, Any]) -> list[dict[str, Any]]:
@@ -931,17 +994,22 @@ def _parse_opencode_multipliers(cost: dict[str, Any]) -> list[dict[str, Any]]:
         when = entry.get("when")
         if isinstance(when, dict):
             parsed_when: dict[str, Any] = {}
-            days = when.get("utc_days")
-            if isinstance(days, dict):
-                in_days = days.get("in")
-                if isinstance(in_days, (list, tuple, set)):
-                    names = sorted({str(d).lower()[:3] for d in in_days if isinstance(d, str) and d})
-                    if names:
-                        parsed_when["utc_days"] = names
+            day_restriction_dropped = False
+            day_tokens = _opencode_day_tokens(when)
+            if day_tokens:
+                names, drop_entry = _expand_opencode_days(day_tokens)
+                if drop_entry:
+                    continue
+                if names:
+                    parsed_when["utc_days"] = sorted(names)
+                else:
+                    # daily/everyday/all: the entry applies every day — keep the
+                    # (possibly empty) ``when`` so the day restriction is gone.
+                    day_restriction_dropped = True
             windows = _opencode_hour_windows(when)
             if windows:
                 parsed_when["utc_hours"] = windows
-            if parsed_when:
+            if parsed_when or day_restriction_dropped:
                 item["when"] = parsed_when
         normalized.append(item)
     return normalized

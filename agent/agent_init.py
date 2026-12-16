@@ -1861,6 +1861,11 @@ def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_c
     agent.compression_in_place = cs.in_place
     # One-time spend warn threshold for maybe_warn_session_spend (E1); 0 disables.
     agent._tripwire_warn_cost_usd = cs.tripwire_warn_cost_usd
+    # Host-side E1 enforcement: the limits ride on the agent in BOTH engine branches so
+    # token-only plugin engines (whose should_compress never sees the kwargs) are still
+    # consulted by _should_compress_with_tripwires.
+    agent._tripwire_message_limit = cs.message_tripwire_limit
+    agent._tripwire_spend_limit = cs.spend_tripwire_limit
     _cc = agent.context_compressor
     # Micro-compaction has no pre-compress checkpoint hook; suppress it while the gate is
     # armed (mirrors native_compaction.py).

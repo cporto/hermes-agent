@@ -22,6 +22,9 @@ from agent.conversation_compression import (
 )
 
 logger = logging.getLogger("agent.turn_context")
+# The host tripwire line is logged under the module __name__ so the fire is visible
+# without inheriting the broader "agent.turn_context" namespace's level.
+_tripwire_logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -304,11 +307,38 @@ def _session_spend_usd(agent: Any) -> float:
     return float(getattr(agent, "session_estimated_cost_usd", 0.0) or 0.0)
 
 
+def _host_tripwire_fire(
+    agent: Any, compressor: Any, message_count: int, session_spend_usd: float,
+) -> Optional[str]:
+    """Host-side E1 consult for engines that only accept tokens: return ``"messages"`` or
+    ``"spend"`` when a tripwire fires, ``None`` otherwise. Does NOT advance the spend
+    meter — the caller does that after the blocked check passes, so a blocked fire leaves
+    ``agent._tripwire_spend_meter_next`` untouched."""
+    msg_limit = int(getattr(agent, "_tripwire_message_limit", 0) or 0)
+    floor = int(getattr(compressor, "protect_first_n", 0) or 0) + \
+        int(getattr(compressor, "protect_last_n", 0) or 0) + 10
+    if msg_limit > 0 and message_count is not None and message_count >= msg_limit and message_count > floor:
+        return "messages"
+    spend_limit = float(getattr(agent, "_tripwire_spend_limit", 0.0) or 0.0)
+    meter = getattr(agent, "_tripwire_spend_meter_next", None)
+    if meter is None:
+        meter = spend_limit  # lazy init: the first fire is at the limit itself
+    if spend_limit > 0 and session_spend_usd is not None and session_spend_usd >= meter:
+        return "spend"
+    return None
+
+
 def _should_compress_with_tripwires(
-    compressor: Any, tokens: int, message_count: int, session_spend_usd: float,
+    compressor: Any, tokens: int, message_count: Optional[int] = None,
+    session_spend_usd: Optional[float] = None,
+    agent: Any = None, session_id: Optional[str] = None,
 ) -> bool:
     """Consult ``should_compress`` with the E1 tripwire kwargs when the engine's signature
-    accepts them; older engines (and plugin doubles) keep the token-only call. Fail-soft."""
+    accepts them; older engines (and plugin doubles) keep the token-only call. Fail-soft.
+
+    For a token-only engine the result is True iff the engine's own token call fires OR a
+    host tripwire (agent._tripwire_message_limit / _tripwire_spend_limit) fires; the host
+    consult is skipped entirely when no agent is supplied (legacy contract)."""
     fn = getattr(compressor, "should_compress", None)
     if not callable(fn):
         return False
@@ -321,7 +351,31 @@ def _should_compress_with_tripwires(
         accepts = False
     if accepts:
         return bool(fn(tokens, message_count=message_count, session_spend_usd=session_spend_usd))
-    return bool(fn(tokens))
+    if bool(fn(tokens)):
+        return True
+    if agent is None:
+        return False
+    trigger = _host_tripwire_fire(agent, compressor, message_count, session_spend_usd)
+    if trigger is None:
+        return False
+    block_fn = getattr(compressor, "_automatic_compression_blocked", None)
+    if callable(block_fn):
+        try:
+            if block_fn():
+                return False
+        except Exception:  # health: allow BLE001 -- a broken block probe blocks, not fires
+            return False
+    if trigger == "spend":
+        spend_limit = float(getattr(agent, "_tripwire_spend_limit", 0.0) or 0.0)
+        agent._tripwire_spend_meter_next = session_spend_usd + spend_limit
+    if trigger == "messages":
+        detail = (f"{message_count} messages >= "
+                  f"limit {int(getattr(agent, '_tripwire_message_limit', 0) or 0)}")
+    else:
+        detail = (f"session spend ${session_spend_usd:.2f} >= "
+                  f"${float(getattr(agent, '_tripwire_spend_limit', 0.0) or 0.0):.2f}")
+    _tripwire_logger.info("Tripwire (host): %s (session %s)", detail, session_id or "none")
+    return True
 
 
 def _log_tripwire_fire(
@@ -437,6 +491,7 @@ def _preflight_compression(
     else:
         _should_compress_now = _should_compress_with_tripwires(
             _compressor, _preflight_tokens, len(out.messages), _session_spend_usd(agent),
+            agent=agent, session_id=agent.session_id,
         )
         if _should_compress_now:
             _log_tripwire_fire(
@@ -458,6 +513,7 @@ def _preflight_compression(
             _apply_grown_window(agent, _compressor, _grown)
             _should_compress_now = _should_compress_with_tripwires(
                 _compressor, _preflight_tokens, len(out.messages), _session_spend_usd(agent),
+                agent=agent, session_id=agent.session_id,
             )
             if _should_compress_now:
                 _log_tripwire_fire(

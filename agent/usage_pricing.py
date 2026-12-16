@@ -623,13 +623,22 @@ def _peak_multiplier_factor(pricing: dict[str, Any], at: datetime) -> Decimal:
         when = entry.get("when")
         if isinstance(when, dict):
             days = when.get("utc_days")
-            if isinstance(days, (list, tuple, set)) and day not in days:
-                continue
+            if "utc_days" in when:
+                if not isinstance(days, (list, tuple, set)) or not days:
+                    logger.debug("peak multiplier entry skipped: unparseable utc_days %r", days)
+                    continue
+                if day not in days:
+                    continue
             windows = when.get("utc_hours")
-            if isinstance(windows, (list, tuple)) and windows and not any(
-                _hour_in_window(now, window) for window in windows
-            ):
-                continue
+            if "utc_hours" in when:
+                if not isinstance(windows, (list, tuple)) or not windows:
+                    logger.debug("peak multiplier entry skipped: unparseable utc_hours %r", windows)
+                    continue
+                if not any(_hour_in_window(now, window) for window in windows):
+                    continue
+        elif when is not None:
+            logger.debug("peak multiplier entry skipped: unparseable when %r", when)
+            continue
         product *= factor
     return product
 
