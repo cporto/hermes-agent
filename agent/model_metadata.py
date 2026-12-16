@@ -869,6 +869,27 @@ def _extract_pricing(payload: dict[str, Any]) -> dict[str, Any]:
     def _per_token(source: dict[str, Any], fields: dict[str, str], scale) -> dict[str, Any]:
         # Provider $/MTok (or Novita's 1/10_000-$ per M) -> per-token strings, the same path usage_pricing uses for OpenRouter.
         return {target: str(scale(float(source[key]))) for target, key in fields.items() if source.get(key) is not None}
+    # OpenCode /models nests rates under ``cost.text`` in $/MTok: ``input.price`` (plus an
+    # optional ``input.cache.read``) and ``output.price``. The /models ``multipliers``
+    # peak-hour field stays out of scope on purpose: extraction prices the list rate only.
+    cost = payload.get("cost")
+    text = cost.get("text") if isinstance(cost, dict) else None
+    if isinstance(text, dict):
+        # The cost.text shape is claimed here; nothing downstream would parse it either,
+        # so an incomplete or malformed shape returns {} rather than falling through.
+        try:
+            inp, out = text.get("input"), text.get("output")
+            if not (isinstance(inp, dict) and isinstance(out, dict)
+                    and inp.get("price") is not None and out.get("price") is not None):
+                return {}
+            opencode_pricing: dict[str, Any] = {"prompt": float(inp["price"]), "completion": float(out["price"])}
+            cache = inp.get("cache")
+            if isinstance(cache, dict) and cache.get("read") is not None:
+                opencode_pricing["cache_read"] = float(cache["read"])
+        except (TypeError, ValueError):
+            return {}
+        # "per_1m_tokens" IS a registered _PRICING_UNIT_DIVISORS key: $/MTok -> per-token.
+        return _normalize_token_rates(opencode_pricing, "per_1m_tokens")
     novita_fields = {"prompt": "input_token_price_per_m", "completion": "output_token_price_per_m"}
     if any(payload.get(k) is not None for k in novita_fields.values()):
         return _per_token(payload, novita_fields, lambda v: v / 10_000 / 1_000_000)
@@ -890,9 +911,16 @@ def _extract_pricing(payload: dict[str, Any]) -> dict[str, Any]:
         pricing: dict[str, Any] = {}
         for target, aliases in alias_map.items():
             for alias in aliases:
-                if alias in normalized and normalized[alias] not in {None, ""}:
-                    pricing[target] = normalized[alias]
-                    break
+                if alias not in normalized:
+                    continue
+                value = normalized[alias]
+                # Values may be unhashable (lists/dicts in richer cost objects, e.g.
+                # OpenCode's multipliers[].when.utc_hours) — a `not in {None, ""}`
+                # membership test would raise TypeError on those. Skip non-scalars.
+                if value is None or value == "" or isinstance(value, (dict, list, tuple, set)):
+                    continue
+                pricing[target] = value
+                break
         if pricing:
             return _normalize_token_rates(pricing, normalized.get("unit"))
     return {}
