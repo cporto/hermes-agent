@@ -485,10 +485,12 @@ def _dispatch(backend: ComputerUseBackend, action: str, args: dict[str, Any], fe
             f"{action} would go to the current target {mismatch!r}, not {requested_app.strip()!r} "
             "— input actions always hit the sticky target from the last capture/focus_app. "
             f"Call capture(app={requested_app.strip()!r}) or focus_app first, then retry.")})
-    # delivery_mode / bring_to_front thread through every input action (background → foreground ladder); input
-    # handlers forward their kwargs to the backend verbatim, so the lease fence and the dedup session key ride
-    # only on read handlers (delivery kwargs would leak into backend input calls, and vice versa).
-    res = spec.handler(backend, action, args, **(dict(delivery_mode=args.get("delivery_mode"), bring_to_front=bool(args.get("bring_to_front")))
+    # delivery_mode / bring_to_front / settle thread through every input action (background → foreground
+    # ladder); input handlers forward their kwargs to the backend verbatim, so the lease fence and the dedup
+    # session key ride only on read handlers (delivery kwargs would leak into backend input calls, and vice versa).
+    res = spec.handler(backend, action, args, **(dict(delivery_mode=args.get("delivery_mode"),
+                                                      bring_to_front=bool(args.get("bring_to_front")),
+                                                      settle=args.get("settle"))
                                                  if spec.input else dict(fence=fence, session_id=session_id)))
     return res if isinstance(res, (str, dict)) else _maybe_follow_capture(backend, res, bool(args.get("capture_after")), fence,
                                                                          session_id=session_id)

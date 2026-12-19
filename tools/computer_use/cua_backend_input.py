@@ -3,6 +3,8 @@ value-setter methods (mixed into ``CuaDriverBackend``)."""
 
 from __future__ import annotations
 
+import math
+
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from tools.computer_use.backend import ActionResult
@@ -13,6 +15,8 @@ _BTF_UNSUPPORTED_MSG = "The connected cua-driver does not advertise the standalo
 _FOREGROUND_UNSUPPORTED_MSG = ("The connected cua-driver action schema does not accept delivery_mode, so foreground "
                                "delivery is unavailable. Use another verified rung without assuming the reported "
                                "package version describes the live schema.")
+_SETTLE_MAX = 10.0
+_SETTLE_BAD_MSG = "settle must be a finite number of seconds between 0 and 10."
 # (what, extra args) pointer addressing form; ``extra`` is None when the caller did not supply that form and
 # may be a callable when computing it has side effects (capability probes) that must follow the refusal checks.
 _Variant = tuple[str, None | dict[str, Any] | Callable[[], dict[str, Any]]]
@@ -73,11 +77,33 @@ class _InputMixin:
         args["delivery_mode"] = "foreground"
         return None
 
+    def _apply_settle(self, action: str, args: dict[str, Any], settle: Optional[float]) -> Optional[ActionResult]:
+        """Attach post_action_wait to an input-action args dict, mirroring ``_apply_delivery``. ``settle`` is the
+        model-facing name for the driver's ``post_action_wait``. 0 means "no wait" and sends no key, so omitted
+        and 0 keep the driver args byte-identical to the default behaviour.
+
+        Returns an ActionResult to short-circuit on refusal, or None to proceed.
+        """
+        if settle is None:
+            return None
+        try:
+            settle = float(settle)
+        except (TypeError, ValueError):
+            return _refuse(action, f"bad settle {settle!r} — {_SETTLE_BAD_MSG}", code="bad_settle")
+        if not math.isfinite(settle) or settle < 0 or settle > _SETTLE_MAX:
+            return _refuse(action, f"bad settle {settle!r} — {_SETTLE_BAD_MSG}", code="bad_settle")
+        if settle > 0:
+            args["post_action_wait"] = settle
+        return None
+
     def _run_input_action(self, action: str, args: dict[str, Any], delivery_mode: Optional[str],
-                          bring_to_front: bool) -> ActionResult:
+                          bring_to_front: bool, settle: Optional[float] = None) -> ActionResult:
         """Apply one delivery rung, optionally focusing via its own tool. ``bring_to_front`` is never an
         input-action property: when requested, the separately approved standalone focus action runs first,
         then the original foreground input runs unchanged."""
+        refusal = self._apply_settle(action, args, settle)
+        if refusal is not None:
+            return refusal
         refusal = self._apply_delivery(action, args, delivery_mode)
         if refusal is not None:
             return refusal
@@ -100,32 +126,39 @@ class _InputMixin:
 
     def click(self, *, element: Optional[int] = None, x: Optional[int] = None, y: Optional[int] = None,
               button: str = "left", click_count: int = 1, modifiers: Optional[list[str]] = None,
-              delivery_mode: Optional[str] = None, bring_to_front: bool = False) -> ActionResult:
+              delivery_mode: Optional[str] = None, bring_to_front: bool = False,
+              settle: Optional[float] = None) -> ActionResult:
         refusal, args = self._target_args("click")
         if refusal is not None:
             return refusal
-        # Tool is chosen by click_count only; `button` goes through click's enum (the driver rejects unknown
-        # buttons). `right_click` / `middle_click` MCP tools are deprecated aliases and never invoked here.
-        # Choose tool by click_count only — single-vs-double — and pass the button through to `click`'s
+        # Choose tool by click_count only — single-vs-double — then pass the button through to `click`'s
         # `button` enum (Surface 5 of NousResearch/hermes-agent#47072). cua-driver-rs gained an explicit
         # `button: "left"|"right"|"middle"` arg on `click` in trycua/cua#1961 which rejects unknown buttons;
         # before that, `middle` was silently mapped to a left-click via name-routing through `right_click`.
+        # `double_click` has no `button` arg — it must not receive one (the driver rejects unknown arguments);
+        # `right_click` / `middle_click` MCP tools are deprecated aliases and never invoked here.
         button_norm = (button or "left").lower()
         if button_norm not in {"left", "right", "middle"}:
             return _refuse("click", f"unknown button {button!r} — expected left, right, middle.")
-        tool, args["button"] = ("double_click" if click_count == 2 else "click"), button_norm
+        if click_count == 2:
+            tool = "double_click"
+        else:
+            tool = "click"
+            args["button"] = button_norm
         refusal = self._pointer_args(tool, args, (
             ("element_index click", {"element_index": element} if element is not None else None),
             ("coordinate click", {"x": x, "y": y} if x is not None and y is not None else None),
         ), "click requires element= or x/y.")
         if modifiers:
             args["modifier"] = modifiers
-        return refusal if refusal is not None else self._run_input_action(tool, args, delivery_mode, bring_to_front)
+        return refusal if refusal is not None else self._run_input_action(tool, args, delivery_mode, bring_to_front,
+                                                                         settle=settle)
 
     def drag(self, *, from_element: Optional[int] = None, to_element: Optional[int] = None,
              from_xy: Optional[tuple[int, int]] = None, to_xy: Optional[tuple[int, int]] = None,
              button: str = "left", modifiers: Optional[list[str]] = None,
-             delivery_mode: Optional[str] = None, bring_to_front: bool = False) -> ActionResult:
+             delivery_mode: Optional[str] = None, bring_to_front: bool = False,
+             settle: Optional[float] = None) -> ActionResult:
         refusal, args = self._target_args("drag")
         if refusal is None:
             refusal = self._pointer_args("drag", args, (
@@ -135,11 +168,13 @@ class _InputMixin:
                                      "to_x": int(to_xy[0]), "to_y": int(to_xy[1])}
                  if from_xy is not None and to_xy is not None else None),
             ), "drag requires from_element/to_element or from_coordinate/to_coordinate.")
-        return refusal if refusal is not None else self._run_input_action("drag", args, delivery_mode, bring_to_front)
+        return refusal if refusal is not None else self._run_input_action("drag", args, delivery_mode, bring_to_front,
+                                                                          settle=settle)
 
     def scroll(self, *, direction: str, amount: int = 3, element: Optional[int] = None,
                x: Optional[int] = None, y: Optional[int] = None, modifiers: Optional[list[str]] = None,
-               delivery_mode: Optional[str] = None, bring_to_front: bool = False) -> ActionResult:
+               delivery_mode: Optional[str] = None, bring_to_front: bool = False,
+               settle: Optional[float] = None) -> ActionResult:
         refusal, args = self._target_args("scroll")
         if refusal is not None:
             return refusal
@@ -155,14 +190,17 @@ class _InputMixin:
              if element is not None and self._active_window_id is not None else None),
             ("coordinate scroll", xy if x is not None and y is not None else None),
         ), None)
-        return refusal if refusal is not None else self._run_input_action("scroll", args, delivery_mode, bring_to_front)
+        return refusal if refusal is not None else self._run_input_action("scroll", args, delivery_mode, bring_to_front,
+                                                                          settle=settle)
 
-    def type_text(self, text: str, *, delivery_mode: Optional[str] = None, bring_to_front: bool = False) -> ActionResult:
+    def type_text(self, text: str, *, delivery_mode: Optional[str] = None, bring_to_front: bool = False,
+                  settle: Optional[float] = None) -> ActionResult:
         refusal, args = self._target_args("type_text", need_window=True)
         return refusal if refusal is not None else self._run_input_action("type_text", {**args, "text": text},
-                                                                          delivery_mode, bring_to_front)
+                                                                          delivery_mode, bring_to_front, settle=settle)
 
-    def key(self, keys: str, *, delivery_mode: Optional[str] = None, bring_to_front: bool = False) -> ActionResult:
+    def key(self, keys: str, *, delivery_mode: Optional[str] = None, bring_to_front: bool = False,
+            settle: Optional[float] = None) -> ActionResult:
         refusal, args = self._target_args("key", need_window=True)
         if refusal is not None:
             return refusal
@@ -170,8 +208,10 @@ class _InputMixin:
         if not key_name:
             return _refuse("key", f"Could not parse key from '{keys}'.")
         if modifiers:  # hotkey requires at least one modifier + one key
-            return self._run_input_action("hotkey", {**args, "keys": modifiers + [key_name]}, delivery_mode, bring_to_front)
-        return self._run_input_action("press_key", {**args, "key": key_name}, delivery_mode, bring_to_front)
+            return self._run_input_action("hotkey", {**args, "keys": modifiers + [key_name]}, delivery_mode,
+                                          bring_to_front, settle=settle)
+        return self._run_input_action("press_key", {**args, "key": key_name}, delivery_mode, bring_to_front,
+                                      settle=settle)
 
     def set_value(self, value: str, element: Optional[int] = None) -> ActionResult:
         """Set a value on an element. Handles AXPopUpButton selects natively."""

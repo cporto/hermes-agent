@@ -180,6 +180,15 @@ _PROPERTIES: dict[str, Any] = {
         ),
         "default": False,
     },
+    "settle": {
+        "type": "number",
+        "description": (
+            "For input actions (click, double_click, right_click, middle_click, type, key, scroll, "
+            "drag). Seconds to wait after the action before returning (passed to the driver as "
+            "post_action_wait). Omitted = no wait. Saves a round-trip when the UI needs a moment to "
+            "react before you capture again. Max 10."
+        ),
+    },
     "capture_after": {
         "type": "boolean",
         "description": (

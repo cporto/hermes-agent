@@ -107,25 +107,29 @@ class ComputerUseBackend(ABC):
     @abstractmethod
     def click(self, *, element: Optional[int] = None, x: Optional[int] = None, y: Optional[int] = None,
               button: str = "left", click_count: int = 1, modifiers: Optional[list[str]] = None,
-              delivery_mode: Optional[str] = None, bring_to_front: bool = False) -> ActionResult: ...
+              delivery_mode: Optional[str] = None, bring_to_front: bool = False,
+              settle: Optional[float] = None) -> ActionResult: ...
 
     @abstractmethod
     def drag(self, *, from_element: Optional[int] = None, to_element: Optional[int] = None,
              from_xy: Optional[tuple[int, int]] = None, to_xy: Optional[tuple[int, int]] = None,
              button: str = "left", modifiers: Optional[list[str]] = None,
-             delivery_mode: Optional[str] = None, bring_to_front: bool = False) -> ActionResult: ...
+             delivery_mode: Optional[str] = None, bring_to_front: bool = False,
+             settle: Optional[float] = None) -> ActionResult: ...
 
     @abstractmethod
     def scroll(self, *, direction: str, amount: int = 3, element: Optional[int] = None,
                x: Optional[int] = None, y: Optional[int] = None, modifiers: Optional[list[str]] = None,
-               delivery_mode: Optional[str] = None, bring_to_front: bool = False) -> ActionResult: ...
+               delivery_mode: Optional[str] = None, bring_to_front: bool = False,
+               settle: Optional[float] = None) -> ActionResult: ...
 
     @abstractmethod
     def type_text(self, text: str, *, delivery_mode: Optional[str] = None,
-                  bring_to_front: bool = False) -> ActionResult: ...
+                  bring_to_front: bool = False, settle: Optional[float] = None) -> ActionResult: ...
 
     @abstractmethod
-    def key(self, keys: str, *, delivery_mode: Optional[str] = None, bring_to_front: bool = False) -> ActionResult: ...
+    def key(self, keys: str, *, delivery_mode: Optional[str] = None, bring_to_front: bool = False,
+            settle: Optional[float] = None) -> ActionResult: ...
 
     @abstractmethod
     def list_apps(self) -> list[dict[str, Any]]: ...  # running apps with bundle IDs, PIDs, window counts
