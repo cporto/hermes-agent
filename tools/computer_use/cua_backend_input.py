@@ -17,6 +17,8 @@ _FOREGROUND_UNSUPPORTED_MSG = ("The connected cua-driver action schema does not 
                                "package version describes the live schema.")
 _SETTLE_MAX = 10.0
 _SETTLE_BAD_MSG = "settle must be a finite number of seconds between 0 and 10."
+_SETTLE_UNSUPPORTED_MSG = ("The connected cua-driver does not accept post_action_wait on this input action, "
+                           "so settle cannot be honoured. Omit settle, or upgrade cua-driver.")
 # (what, extra args) pointer addressing form; ``extra`` is None when the caller did not supply that form and
 # may be a callable when computing it has side effects (capability probes) that must follow the refusal checks.
 _Variant = tuple[str, None | dict[str, Any] | Callable[[], dict[str, Any]]]
@@ -80,7 +82,9 @@ class _InputMixin:
     def _apply_settle(self, action: str, args: dict[str, Any], settle: Optional[float]) -> Optional[ActionResult]:
         """Attach post_action_wait to an input-action args dict, mirroring ``_apply_delivery``. ``settle`` is the
         model-facing name for the driver's ``post_action_wait``. 0 means "no wait" and sends no key, so omitted
-        and 0 keep the driver args byte-identical to the default behaviour.
+        and 0 keep the driver args byte-identical to the default behaviour. A driver that does not advertise
+        ``post_action_wait`` for this tool is refused with ``settle_unsupported`` rather than dropping the wait
+        silently.
 
         Returns an ActionResult to short-circuit on refusal, or None to proceed.
         """
@@ -93,6 +97,8 @@ class _InputMixin:
         if not math.isfinite(settle) or settle < 0 or settle > _SETTLE_MAX:
             return _refuse(action, f"bad settle {settle!r} — {_SETTLE_BAD_MSG}", code="bad_settle")
         if settle > 0:
+            if not self._session.supports_input_property(action, "post_action_wait"):
+                return _refuse(action, _SETTLE_UNSUPPORTED_MSG, code="settle_unsupported")
             args["post_action_wait"] = settle
         return None
 

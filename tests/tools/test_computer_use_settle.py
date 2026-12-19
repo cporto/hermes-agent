@@ -20,6 +20,9 @@ class _FakeSession:
     def __init__(self):
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.last_args: dict[str, Any] = {}
+        # the live driver advertises post_action_wait on every input tool; flip this off to
+        # exercise the fail-closed path against an older driver
+        self.post_action_wait_supported = True
 
     def call_tool(self, name: str, args: dict[str, Any], timeout: float = 30.0):
         self.last_args = dict(args)
@@ -30,6 +33,8 @@ class _FakeSession:
         return False
 
     def supports_input_property(self, tool: str, property_name: str) -> bool:
+        if property_name == "post_action_wait":
+            return self.post_action_wait_supported
         return False
 
     def _has_tool(self, name: str) -> bool:
@@ -135,3 +140,26 @@ def test_key_settle_sends_post_action_wait():
     assert res.ok is True
     assert [name for name, _ in sess.calls] == ["press_key"]
     assert sess.calls[0][1]["post_action_wait"] == 0.25
+
+
+def test_settle_refused_when_driver_does_not_advertise_post_action_wait():
+    """Fails closed: an older driver that would reject the unknown argument gets a clear refusal,
+    not a dropped wait and not a broken tool call."""
+    sess = _FakeSession()
+    sess.post_action_wait_supported = False
+    be = _make_backend(sess)
+    res = be.click(element=3, settle=0.5)
+    assert res.ok is False
+    assert res.code == "settle_unsupported"
+    assert sess.calls == []
+
+
+def test_no_settle_still_works_when_driver_lacks_post_action_wait():
+    """Omitting settle must not consult the property at all — default behaviour is unchanged."""
+    sess = _FakeSession()
+    sess.post_action_wait_supported = False
+    be = _make_backend(sess)
+    res = be.click(element=3)
+    assert res.ok is True
+    assert [name for name, _ in sess.calls] == ["click"]
+    assert "post_action_wait" not in sess.calls[0][1]
