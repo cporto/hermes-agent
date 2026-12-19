@@ -82,6 +82,7 @@ class ActionResult:
     degraded: Optional[bool] = None  # AX walk found no actionable elements (act by px instead)
     delivery_mode: Optional[str] = None  # the delivery_mode the caller requested, echoed back
     code: Optional[str] = None       # refusal code, e.g. "background_unavailable", "desktop_scope_disabled"
+    recovery: Optional[dict[str, Any]] = None  # in-tool stale-click recovery that already ran for this result
 
 
 class ComputerUseBackend(ABC):

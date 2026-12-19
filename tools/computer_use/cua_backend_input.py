@@ -40,7 +40,7 @@ class _InputMixin:
     def _target_args(self, action: str, *, need_window: bool = False) -> tuple[Optional[ActionResult], dict[str, Any]]:
         """``(refusal, base args)`` for an input action against the sticky target."""
         if self._active_pid is None or (need_window and self._active_window_id is None):
-            return _refuse(action, _NO_TARGET_MSG), {}
+            return _refuse(action, _NO_TARGET_MSG, code="no_active_window"), {}
         return None, {"pid": self._active_pid, **({"window_id": self._active_window_id} if need_window else {})}
 
     def _pointer_args(self, tool: str, args: dict[str, Any], variants: Sequence[_Variant],
@@ -50,7 +50,7 @@ class _InputMixin:
         for what, extra in variants:
             if extra is not None:
                 if self._active_window_id is None:
-                    return _refuse(tool, f"No active window_id for {what}.")
+                    return _refuse(tool, f"No active window_id for {what}.", code="no_active_window")
                 if isinstance(extra, dict):
                     args.update(extra)
                 elif callable(extra):

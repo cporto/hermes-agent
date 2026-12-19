@@ -17,6 +17,7 @@ import sys
 import threading
 import uuid
 from collections import namedtuple
+from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
@@ -472,7 +473,11 @@ def _dispatch(backend: ComputerUseBackend, action: str, args: dict[str, Any], fe
               session_id: Optional[str] = None) -> Any:
     """``fence`` raises when the screen lease moved since admission; capture paths call it as soon as the
     frame is in hand, before anything derived from it leaves the process (including the screenshot dedup
-    cache keyed by ``session_id``)."""
+    cache keyed by ``session_id``).
+
+    Input actions that the driver refused BEFORE delivering any event (``no_active_window`` / ``stale_element``)
+    get one in-tool recovery step here (post-approval, so a retry never re-prompts); the boolean tool arg
+    ``recovery=False`` disables it."""
     spec = _ACTIONS.get(action)
     if spec is None:
         return json.dumps({"error": f"unknown action {action!r}" + (f" — did you mean {hint!r}? See the action enum in the tool schema."
@@ -492,8 +497,63 @@ def _dispatch(backend: ComputerUseBackend, action: str, args: dict[str, Any], fe
                                                       bring_to_front=bool(args.get("bring_to_front")),
                                                       settle=args.get("settle"))
                                                  if spec.input else dict(fence=fence, session_id=session_id)))
+    if spec.input and isinstance(res, ActionResult) and args.get("recovery") is not False:
+        res = _recover_refused_input(backend, action, spec, args, res, fence=fence, session_id=session_id)
     return res if isinstance(res, (str, dict)) else _maybe_follow_capture(backend, res, bool(args.get("capture_after")), fence,
                                                                          session_id=session_id)
+
+# Input refusals the driver raised BEFORE posting any event (nothing was delivered), so a single retry or a
+# re-target is safe. Anything else (including a delivered `ok`) never recovers.
+_REFUSED_BEFORE_DELIVERY = frozenset({"no_active_window", "stale_element"})
+
+def _recovery_capture(backend: ComputerUseBackend) -> CaptureResult:
+    """Re-capture the same app once (ax: the element list is what the model needs, no image round trip)."""
+    target = getattr(backend, "_last_target", None) or {}
+    if isinstance(target, dict) and target.get("pid") is not None and target.get("window_id") is not None:
+        return backend.capture(mode="ax", pid=target["pid"], window_id=target["window_id"])
+    return backend.capture(mode="ax", app=getattr(backend, "_last_app", None) or None)
+
+def _recover_refused_input(backend: ComputerUseBackend, action: str, spec: _ActionSpec, args: dict[str, Any],
+                           res: ActionResult, fence: Callable[[], None] = lambda: None,
+                           session_id: Optional[str] = None) -> Any:
+    """One pre-delivery recovery for an input action, split by whether anything was delivered.
+
+    Runs inside `_dispatch` only, after approval already happened, and never touches the approval gate. Returns
+    the original result (annotated with `recovery`) or, for `stale_element`, a fresh capture payload to re-target
+    from. Exactly one attempt, never a loop."""
+    if res.ok or res.code not in _REFUSED_BEFORE_DELIVERY:
+        return res
+    if res.code == "stale_element":
+        # An element index is not an identity: replaying it could hit whatever now occupies that index, so the
+        # input is NEVER re-issued — the fresh list is returned for the model to re-choose from.
+        try:
+            cap = _recovery_capture(backend)
+        except Exception as e:
+            logger.warning("stale_element recovery capture failed: %s", e)
+            return res
+        fence()
+        retarget = ActionResult(ok=False, action=res.action, code="stale_target", message=(
+            f"{res.message} — a fresh capture is attached; re-choose the element from the new element list "
+            "before acting."))
+        payload = {**_action_payload(retarget),
+                   "recovery": {"attempted": True, "kind": "recapture-retarget", "attempts": 1}}
+        return json.dumps({**json.loads(_capture_response(cap, session_id=session_id)), **payload})
+    # no_active_window: the driver refused before posting any event, so re-capturing and re-issuing the SAME
+    # action once is safe. Past the approval gate already — the retry must not re-prompt.
+    recovery = {"attempted": True, "kind": "recapture-retry", "attempts": 1}
+    try:
+        _recovery_capture(backend)
+    except Exception as e:
+        logger.warning("no_active_window recovery capture failed: %s", e)
+        return replace(res, recovery={**recovery, "attempts": 0})
+    retry = spec.handler(backend, action, args, **dict(delivery_mode=args.get("delivery_mode"),
+                                                      bring_to_front=bool(args.get("bring_to_front")),
+                                                      settle=args.get("settle")))
+    if isinstance(retry, ActionResult) and retry.ok:
+        return replace(retry, recovery=recovery, code=retry.code if retry.code is not None else "recovered")
+    # Refused again: keep the ORIGINAL refusal (code/message), never loop. The backend's own result object is
+    # never mutated — it may be shared/cached, and a stale `recovery` field would leak into a later call.
+    return replace(res, recovery=recovery)
 
 # ── Response shaping ────────────────────────────────────────────────────────
 def _classify_action_result(res: ActionResult) -> dict[str, Any]:
@@ -504,7 +564,7 @@ def _classify_action_result(res: ActionResult) -> dict[str, Any]:
     if res.effect == "unverifiable":
         return {"decision": "verify_fresh_state", "hint": ("Input was delivered but not confirmed. Re-capture and check the "
                 "result BEFORE any retry — do not repeat the input on an escalation recommendation alone.")}
-    if res.effect == "suspected_noop" or not res.ok or res.code is not None:
+    if res.effect == "suspected_noop" or not res.ok or (res.code is not None and res.code != "recovered"):
         meta = res.meta if isinstance(res.meta, dict) else {}
         delivered, requested = meta.get("delivered_chars"), meta.get("requested_chars")
         if (
@@ -549,6 +609,7 @@ def _action_payload(res: ActionResult) -> dict[str, Any]:
     return {"ok": res.ok, "action": res.action, **_present(message=res.message),
             **{k: v for k in ("verified", "effect", "escalation", "path", "degraded", "delivery_mode", "code")
                if (v := getattr(res, k)) is not None}, **_present(meta=res.meta),
+            **({"recovery": res.recovery} if res.recovery is not None else {}),
             "verdict": _classify_action_result(res)}
 
 def _text_response(res: ActionResult) -> str:
