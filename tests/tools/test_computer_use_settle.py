@@ -1,10 +1,11 @@
-"""Regression tests for the `settle` → `post_action_wait` pass-through on input actions.
+"""Regression tests for the `settle` parameter on input actions.
 
 `settle` lets one computer_use call do "act, wait N seconds" instead of burning a
-model round trip on `computer_use(action="wait", seconds=N)`. It must reach the
-driver as `post_action_wait` on the tool-call args, only when supplied and
-non-zero: omitted and 0 keep the driver args byte-identical to the default
-behaviour. Invalid values are refused before any driver call.
+model round trip on `computer_use(action="wait", seconds=N)`. The wait is a
+Hermes-side sleep after the driver call: the live cua-driver's `post_action_wait`
+is an enum ("default" | "none"), not seconds, so nothing may be sent to the
+driver. Omitted or 0 means no sleep and no driver-arg change. Invalid values are
+refused before any driver call.
 
 Stdlib + pytest only. No live cua-driver, no network.
 """
@@ -20,9 +21,6 @@ class _FakeSession:
     def __init__(self):
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.last_args: dict[str, Any] = {}
-        # the live driver advertises post_action_wait on every input tool; flip this off to
-        # exercise the fail-closed path against an older driver
-        self.post_action_wait_supported = True
 
     def call_tool(self, name: str, args: dict[str, Any], timeout: float = 30.0):
         self.last_args = dict(args)
@@ -33,8 +31,6 @@ class _FakeSession:
         return False
 
     def supports_input_property(self, tool: str, property_name: str) -> bool:
-        if property_name == "post_action_wait":
-            return self.post_action_wait_supported
         return False
 
     def _has_tool(self, name: str) -> bool:
@@ -52,43 +48,65 @@ def _make_backend(session: _FakeSession):
     return be
 
 
-def test_click_settle_sends_post_action_wait():
+def _spy_sleep(monkeypatch):
+    """Record every sleep the input mixin performs, without waiting."""
+    import tools.computer_use.cua_backend_input as mod
+    slept: list[float] = []
+    monkeypatch.setattr(mod.time, "sleep", lambda s: slept.append(s))
+    return slept
+
+
+def test_click_settle_sleeps_after_the_driver_call(monkeypatch):
+    slept = _spy_sleep(monkeypatch)
     sess = _FakeSession()
     be = _make_backend(sess)
     res = be.click(element=3, settle=0.5)
     assert res.ok is True
     assert [name for name, _ in sess.calls] == ["click"]
-    assert sess.calls[0][1]["post_action_wait"] == 0.5
+    assert slept == [0.5]
 
 
-def test_click_without_settle_sends_no_post_action_wait_key():
+def test_settle_is_never_sent_to_the_driver(monkeypatch):
+    """post_action_wait is an enum on the live driver — seconds must never be forwarded."""
+    _spy_sleep(monkeypatch)
+    sess = _FakeSession()
+    be = _make_backend(sess)
+    be.click(element=3, settle=0.5)
+    assert "post_action_wait" not in sess.calls[0][1]
+
+
+def test_click_without_settle_does_not_sleep(monkeypatch):
+    slept = _spy_sleep(monkeypatch)
     sess = _FakeSession()
     be = _make_backend(sess)
     res = be.click(element=3)
     assert res.ok is True
-    assert [name for name, _ in sess.calls] == ["click"]
+    assert slept == []
     assert "post_action_wait" not in sess.calls[0][1]
 
 
-def test_click_settle_zero_sends_no_post_action_wait_key():
+def test_click_settle_zero_does_not_sleep(monkeypatch):
+    slept = _spy_sleep(monkeypatch)
     sess = _FakeSession()
     be = _make_backend(sess)
     res = be.click(element=3, settle=0)
     assert res.ok is True
-    assert [name for name, _ in sess.calls] == ["click"]
-    assert "post_action_wait" not in sess.calls[0][1]
+    assert slept == []
 
 
-def test_click_negative_settle_refused_without_driver_call():
+def test_click_negative_settle_refused_without_driver_call(monkeypatch):
+    slept = _spy_sleep(monkeypatch)
     sess = _FakeSession()
     be = _make_backend(sess)
     res = be.click(element=3, settle=-1)
     assert res.ok is False
     assert res.code == "bad_settle"
     assert sess.calls == []
+    assert slept == []
 
 
-def test_click_nan_settle_refused_without_driver_call():
+def test_click_nan_settle_refused_without_driver_call(monkeypatch):
+    _spy_sleep(monkeypatch)
     sess = _FakeSession()
     be = _make_backend(sess)
     res = be.click(element=3, settle=float("nan"))
@@ -97,7 +115,8 @@ def test_click_nan_settle_refused_without_driver_call():
     assert sess.calls == []
 
 
-def test_click_inf_settle_refused_without_driver_call():
+def test_click_inf_settle_refused_without_driver_call(monkeypatch):
+    _spy_sleep(monkeypatch)
     sess = _FakeSession()
     be = _make_backend(sess)
     res = be.click(element=3, settle=float("inf"))
@@ -106,7 +125,8 @@ def test_click_inf_settle_refused_without_driver_call():
     assert sess.calls == []
 
 
-def test_click_settle_over_max_refused_without_driver_call():
+def test_click_settle_over_max_refused_without_driver_call(monkeypatch):
+    _spy_sleep(monkeypatch)
     sess = _FakeSession()
     be = _make_backend(sess)
     res = be.click(element=3, settle=10.5)
@@ -115,51 +135,31 @@ def test_click_settle_over_max_refused_without_driver_call():
     assert sess.calls == []
 
 
-def test_scroll_settle_sends_post_action_wait():
+def test_scroll_settle_sleeps(monkeypatch):
+    slept = _spy_sleep(monkeypatch)
     sess = _FakeSession()
     be = _make_backend(sess)
     res = be.scroll(direction="down", element=3, settle=1.0)
     assert res.ok is True
     assert [name for name, _ in sess.calls] == ["scroll"]
-    assert sess.calls[0][1]["post_action_wait"] == 1.0
+    assert slept == [1.0]
 
 
-def test_type_text_settle_sends_post_action_wait():
+def test_type_text_settle_sleeps(monkeypatch):
+    slept = _spy_sleep(monkeypatch)
     sess = _FakeSession()
     be = _make_backend(sess)
     res = be.type_text("hello", settle=0.25)
     assert res.ok is True
     assert [name for name, _ in sess.calls] == ["type_text"]
-    assert sess.calls[0][1]["post_action_wait"] == 0.25
+    assert slept == [0.25]
 
 
-def test_key_settle_sends_post_action_wait():
+def test_key_settle_sleeps(monkeypatch):
+    slept = _spy_sleep(monkeypatch)
     sess = _FakeSession()
     be = _make_backend(sess)
     res = be.key("escape", settle=0.25)
     assert res.ok is True
     assert [name for name, _ in sess.calls] == ["press_key"]
-    assert sess.calls[0][1]["post_action_wait"] == 0.25
-
-
-def test_settle_refused_when_driver_does_not_advertise_post_action_wait():
-    """Fails closed: an older driver that would reject the unknown argument gets a clear refusal,
-    not a dropped wait and not a broken tool call."""
-    sess = _FakeSession()
-    sess.post_action_wait_supported = False
-    be = _make_backend(sess)
-    res = be.click(element=3, settle=0.5)
-    assert res.ok is False
-    assert res.code == "settle_unsupported"
-    assert sess.calls == []
-
-
-def test_no_settle_still_works_when_driver_lacks_post_action_wait():
-    """Omitting settle must not consult the property at all — default behaviour is unchanged."""
-    sess = _FakeSession()
-    sess.post_action_wait_supported = False
-    be = _make_backend(sess)
-    res = be.click(element=3)
-    assert res.ok is True
-    assert [name for name, _ in sess.calls] == ["click"]
-    assert "post_action_wait" not in sess.calls[0][1]
+    assert slept == [0.25]

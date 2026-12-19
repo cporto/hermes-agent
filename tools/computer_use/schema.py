@@ -184,9 +184,9 @@ _PROPERTIES: dict[str, Any] = {
         "type": "number",
         "description": (
             "For input actions (click, double_click, right_click, middle_click, type, key, scroll, "
-            "drag). Seconds to wait after the action before returning (passed to the driver as "
-            "post_action_wait). Omitted = no wait. Saves a round-trip when the UI needs a moment to "
-            "react before you capture again. Max 10."
+            "drag). Seconds to wait after the action before this call returns, so a UI that needs a moment "
+            "to react is settled before you capture again — without spending a whole extra turn on a wait. "
+            "Omitted or 0 = no wait. Max 10."
         ),
     },
     "capture_after": {

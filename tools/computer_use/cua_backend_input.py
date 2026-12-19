@@ -4,6 +4,7 @@ value-setter methods (mixed into ``CuaDriverBackend``)."""
 from __future__ import annotations
 
 import math
+import time
 
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -17,8 +18,6 @@ _FOREGROUND_UNSUPPORTED_MSG = ("The connected cua-driver action schema does not 
                                "package version describes the live schema.")
 _SETTLE_MAX = 10.0
 _SETTLE_BAD_MSG = "settle must be a finite number of seconds between 0 and 10."
-_SETTLE_UNSUPPORTED_MSG = ("The connected cua-driver does not accept post_action_wait on this input action, "
-                           "so settle cannot be honoured. Omit settle, or upgrade cua-driver.")
 # (what, extra args) pointer addressing form; ``extra`` is None when the caller did not supply that form and
 # may be a callable when computing it has side effects (capability probes) that must follow the refusal checks.
 _Variant = tuple[str, None | dict[str, Any] | Callable[[], dict[str, Any]]]
@@ -80,11 +79,13 @@ class _InputMixin:
         return None
 
     def _apply_settle(self, action: str, args: dict[str, Any], settle: Optional[float]) -> Optional[ActionResult]:
-        """Attach post_action_wait to an input-action args dict, mirroring ``_apply_delivery``. ``settle`` is the
-        model-facing name for the driver's ``post_action_wait``. 0 means "no wait" and sends no key, so omitted
-        and 0 keep the driver args byte-identical to the default behaviour. A driver that does not advertise
-        ``post_action_wait`` for this tool is refused with ``settle_unsupported`` rather than dropping the wait
-        silently.
+        """Validate ``settle`` — the model-facing "seconds to wait after this action before returning".
+
+        The wait itself happens in :meth:`_run_input_action` after the driver call, on the Hermes side.
+        It is deliberately NOT sent to the driver: the live cua-driver's ``post_action_wait`` is an enum
+        (``"default" | "none"``), not a number of seconds, so passing seconds through is rejected with
+        ``invalid_arguments``. Sleeping here keeps the win (no extra model round trip for a wait) without
+        depending on driver semantics. 0 means "no wait"; omitted leaves behaviour untouched.
 
         Returns an ActionResult to short-circuit on refusal, or None to proceed.
         """
@@ -96,10 +97,6 @@ class _InputMixin:
             return _refuse(action, f"bad settle {settle!r} — {_SETTLE_BAD_MSG}", code="bad_settle")
         if not math.isfinite(settle) or settle < 0 or settle > _SETTLE_MAX:
             return _refuse(action, f"bad settle {settle!r} — {_SETTLE_BAD_MSG}", code="bad_settle")
-        if settle > 0:
-            if not self._session.supports_input_property(action, "post_action_wait"):
-                return _refuse(action, _SETTLE_UNSUPPORTED_MSG, code="settle_unsupported")
-            args["post_action_wait"] = settle
         return None
 
     def _run_input_action(self, action: str, args: dict[str, Any], delivery_mode: Optional[str],
@@ -126,6 +123,8 @@ class _InputMixin:
             if not focused.ok:
                 return focused
         result = self._action(action, args)
+        if settle and settle > 0:
+            time.sleep(float(settle))
         if bring_to_front:
             result.meta["foreground_focus"] = {"invoked": True, "tool": "bring_to_front"}
         return result
