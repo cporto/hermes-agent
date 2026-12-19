@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import math
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
@@ -307,18 +308,50 @@ def _session_spend_usd(agent: Any) -> float:
     return float(getattr(agent, "session_estimated_cost_usd", 0.0) or 0.0)
 
 
+def _tripwire_message_suppression_active(agent: Any, message_count: int) -> bool:
+    """True when the messages tripwire must not fire again yet (no-headroom window)."""
+    prev = getattr(agent, "_tripwire_message_last_fire_count", None)
+    if prev is None:
+        return False
+    window = max(20, math.ceil(0.05 * int(prev)))
+    if message_count < int(prev):
+        return False        # the transcript actually shrank since the last fire -> allow
+    if message_count >= int(prev) + window:
+        return False        # growth lift -> allow
+    last_mono = getattr(agent, "_tripwire_message_last_fire_monotonic", None)
+    if last_mono is not None and (time.monotonic() - float(last_mono)) >= 30 * 60.0:
+        return False        # 30-minute wall clock lift -> allow
+    return True
+
+
 def _host_tripwire_fire(
     agent: Any, compressor: Any, message_count: int, session_spend_usd: float,
 ) -> Optional[str]:
     """Host-side E1 consult for engines that only accept tokens: return ``"messages"`` or
     ``"spend"`` when a tripwire fires, ``None`` otherwise. Does NOT advance the spend
     meter — the caller does that after the blocked check passes, so a blocked fire leaves
-    ``agent._tripwire_spend_meter_next`` untouched."""
+    ``agent._tripwire_spend_meter_next`` untouched.
+
+    The messages trigger fires at most once per growth/clock window: an engine that commits a
+    count-neutral in-place pass every turn would otherwise re-fire the tripwire forever."""
     msg_limit = int(getattr(agent, "_tripwire_message_limit", 0) or 0)
     floor = int(getattr(compressor, "protect_first_n", 0) or 0) + \
         int(getattr(compressor, "protect_last_n", 0) or 0) + 10
     if msg_limit > 0 and message_count is not None and message_count >= msg_limit and message_count > floor:
-        return "messages"
+        if _tripwire_message_suppression_active(agent, message_count):
+            prev = int(getattr(agent, "_tripwire_message_last_fire_count", 0) or 0)
+            if getattr(agent, "_tripwire_message_suppress_logged_at", None) != prev:
+                agent._tripwire_message_suppress_logged_at = prev
+                logger.info(
+                    "Tripwire (host): messages trigger suppressed until +%s messages or 30 min "
+                    "(last fire at %s, now %s)",
+                    max(20, math.ceil(0.05 * prev)), prev, message_count,
+                )
+        else:
+            agent._tripwire_message_last_fire_count = message_count
+            agent._tripwire_message_last_fire_monotonic = time.monotonic()
+            agent._tripwire_message_suppress_logged_at = None
+            return "messages"
     spend_limit = float(getattr(agent, "_tripwire_spend_limit", 0.0) or 0.0)
     meter = getattr(agent, "_tripwire_spend_meter_next", None)
     if meter is None:

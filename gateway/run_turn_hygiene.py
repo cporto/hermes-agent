@@ -709,15 +709,27 @@ class GatewayTurnHygieneMixin:
             _hyg_aborted = True
         # Recovery decision lives in the unit-tested predicate: the "neither rotated nor in place"
         # path reuses pre-compression counts, so a numbers-only check would read a no-op as success.
-        if not _hyg_aborted and hygiene_compaction_recovered(
+        _hyg_recovered = not _hyg_aborted and hygiene_compaction_recovered(
             aborted=_hyg_aborted, rotated=_hyg_rotated, in_place=_hyg_in_place,
             msg_count=plan.msg_count, new_count=_new_count, approx_tokens=plan.approx_tokens,
             new_tokens=_new_tokens,
-        ):
+        )
+        if _hyg_recovered:
             await asyncio.to_thread(_reset_hygiene_failure_streak, self, session_key)
         if _hyg_rotated or _hyg_in_place:
-            # A committed compression lifts the no-progress backoff: fresh evidence replaced the arm.
-            _clear_hygiene_no_progress_backoff(session_entry.session_id)
+            if _hyg_recovered:
+                # A committed compression that made material progress lifts the no-progress backoff:
+                # fresh evidence replaced the arm.
+                _clear_hygiene_no_progress_backoff(session_entry.session_id)
+            else:
+                # Committed in place with NO headroom (count not reduced and rough tokens fell < 5%):
+                # an engine that only offloads in place re-commits the identical transcript every turn.
+                # Arm the per-session no-progress backoff so the plan-phase consult holds until the
+                # growth/clock lift instead of paying the archive/re-insert churn on every message.
+                _arm_hygiene_no_progress_backoff(
+                    session_entry.session_id,
+                    reason="count-neutral in-place commit (no headroom)", active_count=_new_count,
+                )
         elif not _hyg_aborted:
             # Refused rewrite (rotated=False, in_place=False) that did not abort: the engine returned
             # the transcript unchanged, so the identical attempt would re-fire every turn. Arm the

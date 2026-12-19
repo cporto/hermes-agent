@@ -172,3 +172,49 @@ def test_spend_warn_threshold_zero_disables():
     agent._tripwire_warn_cost_usd = 0.0
     tcc.maybe_warn_session_spend(agent)
     assert agent.warnings == []
+
+
+# --- host E1 message-tripwire fire suppression (count-neutral commit loop) ---------------
+
+def _host_tripwire_agent(**kw):
+    from types import SimpleNamespace
+    return SimpleNamespace(**{
+        "_tripwire_message_limit": 800, "_tripwire_spend_limit": 0.0,
+        "_tripwire_spend_meter_next": None, "session_id": "sess-tripwire",
+        "session_estimated_cost_usd": 0.0, **kw,
+    })
+
+
+def _host_tripwire_compressor():
+    from types import SimpleNamespace
+    return SimpleNamespace(protect_first_n=3, protect_last_n=20)
+
+
+def test_host_tripwire_message_fire_once_per_growth_window():
+    """The messages tripwire fires once, is suppressed on the very next turn at the same count
+    (a count-neutral in-place commit is not progress), and re-fires only after the growth lift."""
+    comp = _host_tripwire_compressor()
+    agent = _host_tripwire_agent()
+    assert tcc._host_tripwire_fire(agent, comp, 1102, 0.0) == "messages"
+    assert tcc._host_tripwire_fire(agent, comp, 1102, 0.0) is None   # suppressed: no growth
+    assert tcc._host_tripwire_fire(agent, comp, 1150, 0.0) is None   # window = +56 (5% of 1102)
+    assert tcc._host_tripwire_fire(agent, comp, 1200, 0.0) == "messages"  # growth lift (>= +56)
+    # A fresh agent (new session / first turn over the limit) fires immediately.
+    assert tcc._host_tripwire_fire(_host_tripwire_agent(), comp, 900, 0.0) == "messages"
+
+
+def test_host_tripwire_message_suppression_lifts_when_the_transcript_shrinks():
+    """A real compressor shrank the transcript since the last fire -> the tripwire re-arms."""
+    comp = _host_tripwire_compressor()
+    agent = _host_tripwire_agent()
+    assert tcc._host_tripwire_fire(agent, comp, 1200, 0.0) == "messages"
+    assert tcc._host_tripwire_fire(agent, comp, 1200, 0.0) is None
+    assert tcc._host_tripwire_fire(agent, comp, 1100, 0.0) == "messages"  # count dropped
+
+
+def test_host_tripwire_spend_still_answers_while_messages_are_suppressed():
+    """Suppression of the messages trigger never masks the spend tripwire."""
+    comp = _host_tripwire_compressor()
+    agent = _host_tripwire_agent(_tripwire_spend_limit=6.0)
+    assert tcc._host_tripwire_fire(agent, comp, 1102, 0.0) == "messages"
+    assert tcc._host_tripwire_fire(agent, comp, 1102, 6.0) == "spend"

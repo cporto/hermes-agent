@@ -308,3 +308,68 @@ async def test_first_skip_logs_info_and_repeats_log_debug(caplog):
         await _plan(host, entry, plan.msg_count)
     skips = [r for r in caplog.records if "no-progress backoff active" in r.message]
     assert [r.levelno for r in skips] == [logging.INFO]
+
+
+# ---------------------------------------------------------------------------
+# Count-neutral in-place commit (no headroom) arms instead of clearing
+# ---------------------------------------------------------------------------
+
+
+async def _apply_in_place_result(host, session_entry, plan, compressed):
+    """Drive _hmwa_hygiene_apply_result through a committed in-place (same-session) path."""
+    await host._hmwa_hygiene_apply_result(
+        _attempt(_InPlaceAgent(session_entry.session_id), compressed), _make_settings(),
+        compressed, compressed, plan,
+        session_entry=session_entry, session_key=session_entry.session_key, source=None,
+        _quick_key="quick", run_generation=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_count_neutral_in_place_commit_arms_backoff_and_next_plan_skips(caplog):
+    """A committed in-place pass that keeps the SAME count and cuts rough tokens by < 5% made no
+    headroom (the mermaid_offload loop: 1170 -> 1170 msgs, estimate not reduced): it must ARM the
+    no-progress backoff instead of clearing it, so the next plan skips the attempt."""
+    host, entry = _BackoffHost(), _session_entry()
+    plan = await _plan(host, entry, 60)  # approx_tokens = the actual source (200k)
+    # Same count, rough estimate up (60 -> ~300k vs the 200k actual): no headroom.
+    same_count = _history(60, content_size=20_000)
+
+    await _apply_in_place_result(host, entry, plan, same_count)
+
+    assert entry.session_id in _no_progress_backoffs
+    armed = _no_progress_backoffs[entry.session_id]
+    assert armed["reason"] == "count-neutral in-place commit (no headroom)"
+    assert armed["active_count_at_arm"] == 60
+    # The in-place commit reset last_prompt_tokens; restore the token pressure so the plan check
+    # exercises the backoff consult (not the under-threshold path).
+    entry.last_prompt_tokens = 200_000
+    with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
+        held = await _plan(host, entry, 60)
+    assert held.needs_compress is False
+    assert any("no-progress backoff active" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_in_place_commit_with_headroom_clears_the_backoff():
+    """An in-place commit that DID make material progress — a >= 5% token cut at the same count, or
+    a count drop — clears the armed backoff (existing contract preserved)."""
+    host, entry = _BackoffHost(), _session_entry()
+    plan = await _plan(host, entry, 60)  # actual 200k; threshold 0.95 * 200k = 190k
+    no_headroom = _history(60, content_size=20_000)  # same count, ~300k rough
+
+    # Case 1: same count, rough tokens fall >= 5% (60.5k < 190k).
+    await _apply_in_place_result(host, entry, plan, no_headroom)
+    assert entry.session_id in _no_progress_backoffs
+    await _apply_in_place_result(host, entry, plan, _history(60, content_size=4_000))
+    assert entry.session_id not in _no_progress_backoffs
+    entry.last_prompt_tokens = 200_000
+    assert (await _plan(host, entry, 60)).needs_compress is True
+
+    # Case 2: the count itself drops (a row-count win counts regardless of the token estimate).
+    await _apply_in_place_result(host, entry, plan, no_headroom)
+    assert entry.session_id in _no_progress_backoffs
+    await _apply_in_place_result(host, entry, plan, _history(30, content_size=20_000))
+    assert entry.session_id not in _no_progress_backoffs
+    entry.last_prompt_tokens = 200_000
+    assert (await _plan(host, entry, 60)).needs_compress is True
