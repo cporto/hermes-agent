@@ -129,6 +129,17 @@
     - tests/gateway/test_api_server.py
     - tests/gateway/test_context_window_runtime.py
 
+- name: compaction-copy-timestamp-carry
+  # Hand-port of upstream #155151 core (98451e19046, 5e8cdc123e1, 6dd2073243e):
+  # pre-archive timestamp carry with exclude_ids, summary stamping helpers, uid race-claim,
+  # re-stamped-copy read heal. Our fork's kept-prefix carry sits in the same functions.
+  pattern: '_stamp_compaction_summary_timestamps|exclude_ids'
+  files:
+    - persistence/sqlite/conversation/_store/messages.py
+    - persistence/sqlite/conversation/_store/messages_sql.py
+  tests:
+    - tests/persistence_sqlite/conversation_store/test_compaction_carry_timestamp.py
+
 - name: media-stream-inlining
   pattern: '_MediaStreamBuffer'
   files:

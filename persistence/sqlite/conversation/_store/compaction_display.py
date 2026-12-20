@@ -30,6 +30,22 @@ def not_a_later_tool_copy_sql(alias: str) -> str:
             f"AND +original.display_order < {alias}.display_order AND {_ORIGINAL_VISIBLE_SQL}))")
 
 
+def not_a_restamped_copy_sql(alias: str) -> str:
+    """SQL twin of fold_restamped_copy: a user/assistant row hides behind an earlier display-visible
+    row with the same uid AND content when only the timestamp or archival state differ (never two live rows)."""
+    return (f" AND NOT ({alias}.role IN ('user', 'assistant') AND {alias}.message_uid IS NOT NULL "
+            f"AND {alias}.message_uid != '' AND {alias}._compressed_summary = 0 AND EXISTS ("
+            f"SELECT 1 FROM messages AS first "
+            f"WHERE first.session_id = {alias}.session_id AND first.message_uid IS NOT NULL "
+            f"AND first.message_uid = {alias}.message_uid AND first.role = {alias}.role "
+            f"AND first.timestamp IS NOT {alias}.timestamp AND first.content IS {alias}.content "
+            f"AND first.display_kind IS {alias}.display_kind AND first._compressed_summary = 0 "
+            f"AND first.tool_calls IS {alias}.tool_calls "
+            f"AND (first.active = 1 OR first.compacted = 1) AND NOT (first.active = 1 AND {alias}.active = 1) "
+            f"AND +first.display_order < {alias}.display_order "
+            f"AND {_ORIGINAL_VISIBLE_SQL.replace('original.', 'first.')}))")
+
+
 def later_tool_copy_ids(db: Any, rows: Iterable[Any]) -> set[int]:
     """Python twin of :func:`not_a_later_tool_copy_sql` over display-set *rows*: the ids it skips.
     Empty when the rows carry no slot (``display_order``) or archive flag (``compacted``)."""
@@ -51,3 +67,33 @@ def later_tool_copy_ids(db: Any, rows: Iterable[Any]) -> set[int]:
             first_slot[owner(row)] = min(first_slot.get(owner(row), slot), slot)
     return {row["id"] for row in candidates if row["message_uid"] and row["display_order"] is not None
             and first_slot.get(owner(row), row["display_order"]) < row["display_order"]}
+
+
+def fold_restamped_copy(row: Any, key: tuple[Any, ...], firsts: dict, earliest: dict) -> tuple[Any, ...]:
+    """Read-side heal for a transcript already doubled by a re-stamped compaction copy (#155151).
+
+    A carried copy written with the compaction time instead of its original's lands in its own display
+    key. It folds onto the first row with the same ``message_uid`` AND the same content (role, content,
+    tool call fields): only the timestamp or the archival state differ. Two live rows never fold, and a
+    same-uid row with different content keeps its own key, so a new writer duplicate stays visible.
+    Tool rows keep their own rule. Nothing is deleted: this only picks the display key. *earliest*
+    records the earliest timestamp of each folded key."""
+    uid = row["message_uid"]
+    if not uid or row["role"] == "tool" or len(key) != 6:
+        return key
+    first = firsts.setdefault((uid, *key[:2], *key[3:]), (key, row["active"]))
+    folded = first[0] if not (first[1] and row["active"]) else key
+    if folded != key:
+        stamps = [ts for ts in (earliest.get(folded, folded[2]), key[2]) if ts is not None]
+        earliest[folded] = min(stamps) if stamps else None
+    return folded
+
+
+def with_earliest_timestamp(row: Any, key: tuple[Any, ...], earliest: dict) -> Any:
+    """*row* as displayed for *key*: a healed fold shows its message's earliest timestamp."""
+    ts = earliest.get(key)
+    if ts is None or ts == row["timestamp"]:
+        return row
+    shown = dict(row)
+    shown["timestamp"] = ts
+    return shown
