@@ -2703,7 +2703,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             "message_count", "tool_call_count", "input_tokens", "output_tokens",
             "cache_read_tokens", "cache_write_tokens", "reasoning_tokens", "estimated_cost_usd",
             "actual_cost_usd", "api_call_count", "parent_session_id", "last_active", "preview",
-            "_lineage_root_id", "pinned", "archived", "hidden", "complete")
+            "_lineage_root_id", "pinned", "archived", "hidden", "complete", "pending", "changes")
         payload = {key: session.get(key) for key in safe_keys if key in session}
         # SQLite stores the flags as 0/1.
         payload.update(
@@ -2887,6 +2887,21 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             _t = _webui_sidecar_title(_home, _s.get("id"))
             if _t:
                 _s["title"] = _t
+
+        # Row facts the stored session row cannot carry (Mercury sidebar): the card the session
+        # is blocked on (in-memory approval / clarify registries) and the edit tally from the
+        # tool results it recorded.
+        from gateway.platforms.api_server_session_facts import change_stats, pending_card
+        _changes = await _api_drain.drain_gate(self).to_thread(
+            change_stats, store, [s.get("id") for s in sessions])
+        for _s in sessions:
+            _sid = _s.get("id") or ""
+            _ch = _changes.get(_sid)
+            if _ch:
+                _s["changes"] = _ch
+            _pd = pending_card(_sid)
+            if _pd:
+                _s["pending"] = _pd
 
         if title_filter and not sessions:
             # A canonical Bot Chat auto-archived by the orphan reaper would make `hermes peer dm`

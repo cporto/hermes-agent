@@ -140,6 +140,14 @@
   tests:
     - tests/persistence_sqlite/conversation_store/test_compaction_carry_timestamp.py
 
+- name: session-row-derived-facts
+  pattern: 'api_server_session_facts|pending_card|change_stats'
+  files:
+    - gateway/platforms/api_server.py
+    - gateway/platforms/api_server_session_facts.py
+  tests:
+    - tests/gateway/test_session_row_facts.py
+
 - name: media-stream-inlining
   pattern: '_MediaStreamBuffer'
   files:
