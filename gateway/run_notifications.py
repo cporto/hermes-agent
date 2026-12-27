@@ -825,7 +825,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
 
         Returns (deliver, info, fail) where ``deliver`` is the zero-arg async callable.
         """
-        from gateway.wake import deliver_wake, persist_delegation_delivery
+        from gateway import wake as _wake
+        from gateway.wake import persist_delegation_delivery
         from approval.gate import pending_gateway_approval_count
 
         persist = lambda: persist_delegation_delivery(adapter, text=synth_text, session_id=raw_sid, evt=evt)
@@ -893,9 +894,10 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
 
         info = "Async delegation completion — waking api_server session %s (gated auto-wake)"
         fail = "Async delegation auto-wake failed for session %s: %s"
-        deliver = (lambda: deliver_wake(
+        deliver = (lambda: _wake.deliver_wake(
             adapter, text=_mark_internal_notification(synth_text), session_id=raw_sid, profile=served,
-            notification_category="result"))
+            notification_category="result",
+            idempotency_key=(f"wake:{delegation_id}" if delegation_id else None)))
         return deliver, info, fail
 
     def _served_api_server_wake_profile(self, evt: dict, raw_sid: str) -> Optional[str]:

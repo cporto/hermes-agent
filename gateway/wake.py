@@ -12,6 +12,7 @@ on transient errors) so callers can rewind cursors / retry instead of silently l
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from typing import Any, Optional
 
@@ -133,7 +134,7 @@ def _local_receipt(source: Any, display_text: str) -> dict:
 
 async def deliver_wake(adapter: Any, *, text: str, session_id: str = "", source: Any = None,
                        notification_category: str = "result", profile: Optional[str] = None,
-                       display_text: str = "") -> None:
+                       display_text: str = "", idempotency_key: Optional[str] = None) -> None:
     """Deliver a wake turn to the session behind ``adapter``. ``session_id`` is the RAW session id
     (``X-Hermes-Session-Id`` / state.db key) — required for non-push adapters. ``source`` is the
     ``SessionSource`` for the synthetic event — required for push-capable adapters. ``profile``
@@ -170,6 +171,8 @@ async def deliver_wake(adapter: Any, *, text: str, session_id: str = "", source:
         extra["profile"] = profile
     if notification_category == "diagnostic":
         extra["notification_category"] = notification_category
+    if idempotency_key:
+        extra["idempotency_key"] = idempotency_key
     await _self_post_chat_completion(adapter, text=text, session_id=session_id, **extra)
 
 
@@ -241,7 +244,8 @@ async def persist_delegation_delivery(adapter: Any, *, text: str, session_id: st
 
 async def _self_post_chat_completion(adapter: Any, *, text: str, session_id: str,
                                       notification_category: str = "result",
-                                      profile: Optional[str] = None) -> None:
+                                      profile: Optional[str] = None,
+                                      idempotency_key: Optional[str] = None) -> None:
     """POST the wake text to the in-pod API server as a normal session turn, using the adapter's
     own bind host/port/key. Session continuation via ``X-Hermes-Session-Id`` is 403-gated on
     ``API_SERVER_KEY``, so a missing key is a hard error rather than a wake in a fresh session
@@ -278,6 +282,8 @@ async def _self_post_chat_completion(adapter: Any, *, text: str, session_id: str
         host = f"[{host}]"  # bare IPv6 literal
     url = f"http://{host}:{port}/v1/chat/completions"
     headers = {"Authorization": f"Bearer {api_key}", "X-Hermes-Session-Id": session_id}
+    if idempotency_key:
+        headers["Idempotency-Key"] = str(idempotency_key)
     payload = {"model": str(getattr(adapter, "_model_name", "") or "hermes-agent"),
                "messages": [{"role": "user", "content": text}], "stream": False}
     if notification_category == "diagnostic":
@@ -298,6 +304,24 @@ async def _self_post_chat_completion(adapter: Any, *, text: str, session_id: str
                         )
                         logger.warning("%s; attempt %d/%d", last_err, attempt + 1, attempts)
                         continue
+                    if resp.status == 409 and idempotency_key:
+                        body_text = await resp.text()
+                        try:
+                            body_obj = json.loads(body_text)
+                            error_code = ((body_obj or {}).get("error") or {}).get("code")
+                        except Exception:
+                            error_code = None
+                        if error_code == "unknown_execution":
+                            logger.warning(
+                                "wake self-post for session %s got HTTP 409 unknown_execution for "
+                                "Idempotency-Key %s; earlier admission is unsettled, not retrying",
+                                session_id, idempotency_key,
+                            )
+                            return
+                        raise RuntimeError(
+                            f"wake self-post failed for session {session_id}: HTTP {resp.status}: "
+                            f"{body_text[:300]}"
+                        )
                     if resp.status >= 400:  # non-transient (auth/validation): fail immediately
                         body = (await resp.text())[:300]
                         raise RuntimeError(
