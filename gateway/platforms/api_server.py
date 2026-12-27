@@ -2899,7 +2899,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             _ch = _changes.get(_sid)
             if _ch:
                 _s["changes"] = _ch
-            _pd = pending_card(_sid)
+            _pd = pending_card(_sid, _adapter=self)
             if _pd:
                 _s["pending"] = _pd
 

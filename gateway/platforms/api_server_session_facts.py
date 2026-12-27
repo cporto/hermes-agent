@@ -11,14 +11,14 @@ import json
 from typing import Any, Iterable
 
 
-def pending_card(session_id: str) -> dict | None:
+def pending_card(session_id: str, *, _adapter: Any = None) -> dict | None:
     """The interactive card the session is blocked on, or None."""
     if not session_id:
         return None
     from gateway.platforms import api_server_card_intercept as _card
     from approval.gate import get_pending_gateway_approval
 
-    for rkey, _strict in _card.approval_resolve_legs(session_id, None):
+    for rkey, _strict in _card.approval_resolve_legs(session_id, None, _adapter=_adapter):
         data = get_pending_gateway_approval(rkey)
         if not data:
             continue
