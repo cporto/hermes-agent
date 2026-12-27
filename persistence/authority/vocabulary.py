@@ -16,6 +16,7 @@ __all__ = [
     "LEGACY_CREATION_SOURCES",
     "LEGACY_LOCAL_SOURCES",
     "NOT_CLIENT_LABELS",
+    "REPLY_SURFACES",
     "RETRY_HORIZON_S",
     "STEERING",
     "OwnerRule",
@@ -71,6 +72,9 @@ def admission_fingerprint(*, canonical_target: str, payload: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+REPLY_SURFACES = frozenset({"desktop", "cli", "tui"})
+
+
 def retry_input(payload: Any) -> Any:
     """The part of a session input payload that is its exact-retry identity: the payload without the
     owner's ``surface_v1.client`` stamp (and without ``surface_v1`` when nothing else is left in it)
@@ -80,9 +84,11 @@ def retry_input(payload: Any) -> Any:
     send and its retry is still the same request. ``approval_session_key`` is a turn-unique run id
     minted fresh on every HTTP request (a new ``chatcmpl-*`` id) and bound by the native producer;
     it must not count toward identity, or a retry carrying the same Idempotency-Key could never match
-    its first admission. The stored payload keeps both stamps; a payload without either (or a
-    non-dict) is returned as is, so the digests of rows written before the stamps existed do not
-    change."""
+    its first admission. An upgrade between send and retry can also change the negotiated reply
+    format: keep the first admission's values but omit both from its digest. HUD and live voice carry
+    distinct user intent and still participate in the comparison. The stored payload keeps both
+    stamps; a payload without either (or a non-dict) is returned as is, so the digests of rows
+    written before the stamps existed do not change."""
     if not isinstance(payload, dict):
         return payload
     # Drop the per-request approval_session_key from api_turn_v1 (native producer binds at accept).
@@ -91,7 +97,9 @@ def retry_input(payload: Any) -> Any:
         payload = {**payload, "api_turn_v1": {k: v for k, v in turn.items() if k != "approval_session_key"}}
     # Drop the owner's surface_v1.client connection stamp (drop surface_v1 when nothing else left).
     surface = payload.get("surface_v1")
-    if not isinstance(surface, dict) or "client" not in surface:
+    if not isinstance(surface, dict) or not surface:
         return payload
     rest = {key: value for key, value in surface.items() if key != "client"}
+    if rest.get("surface") in REPLY_SURFACES:
+        del rest["surface"]
     return {key: value for key, value in payload.items() if key != "surface_v1"} | ({"surface_v1": rest} if rest else {})

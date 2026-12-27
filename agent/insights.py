@@ -44,7 +44,8 @@ def _estimate_cost(session_or_model: dict[str, Any] | str, input_tokens: int = 0
     if isinstance(session_or_model, dict):
         s = session_or_model
         model = s.get("model") or ""
-        usage = CanonicalUsage(**{k: s.get(k) or 0 for k in _TOKEN_KEYS})
+        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens = (int(s.get(k) or 0) for k in _TOKEN_KEYS)
+        usage = CanonicalUsage(input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
         provider, base_url = s.get("billing_provider"), s.get("billing_base_url")
         result = estimate_usage_cost(model, usage, provider=provider, base_url=base_url)
         return float(result.amount_usd or 0.0), result.status

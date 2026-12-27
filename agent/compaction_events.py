@@ -67,7 +67,7 @@ _EXTRA_FAILURE_CLASSES = frozenset({
     "blocked:cooldown", "blocked:structural_backoff", "blocked:ineffective", "blocked:unknown",
     "codex_auto_native", "codex_auto_off", "codex_no_thread", "codex_compaction_failed",
     "session_ownership_lost", "session_ownership_unreadable", "cooldown_state_unreadable", "empty_transcript",
-    "summary_model_benched",
+    "summary_model_benched", "summary_server_failure",
     "summarize_failed", "exchange_skipped", "defrag_failed", "stale_generation", "watermark_unavailable",
     # Structural no-op class (see _STRUCTURAL_NO_OP_CLASSES): closed HERE, not in the shared-metrics
     # contract, whose v4 schema mirrors COMPRESSION_FAILURE_CLASSES exactly.
