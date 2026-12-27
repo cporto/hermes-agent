@@ -33,6 +33,7 @@ sys.path.insert(0, str(REPO))
 
 cc = importlib.import_module("agent.context_compressor")
 tcc = importlib.import_module("agent.turn_context_compaction")
+from agent.context_compressor_refill import RefillWatch
 
 
 class _StubCompressor:
@@ -45,11 +46,12 @@ class _StubCompressor:
         self.spend_tripwire_limit = spend_tripwire_limit
         self.last_prompt_tokens = 0
         self._blocked = blocked
+        self._refill_watch = RefillWatch()
 
     def _automatic_compression_blocked(self, *, ignore_cooldown=False):
         return self._blocked
 
-    def _compression_block_reason(self):
+    def _compression_block_reason(self, *, ignore_cooldown=False):
         return "cooldown:60" if self._blocked else None
 
     # The real implementation under test is mixed in below; tests call

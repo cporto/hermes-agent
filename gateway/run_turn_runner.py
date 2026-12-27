@@ -1357,6 +1357,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             # (the route) on both read and write; fail-safe when nothing is checkpointed/non-continue/
             # prelude None/rejected by this agent.
             _resumed_s3 = False
+            from agent.resume_prelude import build_resume_prelude
+            from agent.stopwords import is_continue_word
             if api is not None and isinstance(api.get('content'), str) and is_continue_word(api['content']):
                 try:
                     _cp = self._runner.session_store.get_resume_checkpoint(ctx.session_key or "")

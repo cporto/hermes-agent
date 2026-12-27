@@ -85,7 +85,7 @@ class TestSummaryRetriesOnTransientError:
                 raise _RateLimitError("Error code: 429 - engine_overloaded")
             return "recovered summary"
 
-        with patch.object(cch, "_chat_summary_attempt", return_value=flaky_attempt):
+        with patch.object(cch, "_planned_summary_attempt", return_value=flaky_attempt):
             result = cch.handle_max_iterations(agent, [], 60)
 
         assert calls["n"] == 2, "expect exactly one retry after the transient 429"
@@ -100,7 +100,7 @@ class TestSummaryRetriesOnTransientError:
             calls["n"] += 1
             raise _RateLimitError("Error code: 429 - engine_overloaded")
 
-        with patch.object(cch, "_chat_summary_attempt", return_value=always_overloaded):
+        with patch.object(cch, "_planned_summary_attempt", return_value=always_overloaded):
             with patch.object(cch, "_summary_fallback_attempt", return_value="summary from fallback provider") as fb:
                 result = cch.handle_max_iterations(agent, [], 60)
 
@@ -114,7 +114,7 @@ class TestSummaryRetriesOnTransientError:
         def deterministic_failure(retry_count):
             raise Exception("Error code: 400 - Extra inputs not permitted")
 
-        with patch.object(cch, "_chat_summary_attempt", return_value=deterministic_failure):
+        with patch.object(cch, "_planned_summary_attempt", return_value=deterministic_failure):
             with patch.object(cch, "_summary_fallback_attempt", return_value="fallback") as fb:
                 result = cch.handle_max_iterations(agent, [], 60)
 

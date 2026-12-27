@@ -338,6 +338,7 @@ def _append_skipped_tool_results(
     *,
     content: str,
     emit_cancelled_hook: bool = False,
+    hook_error_type: Optional[str] = None,
     hook_id: Optional[Callable[[Any], str]] = None,
     flush_stage: Optional[str] = None,
     stop_on_flush_failure: bool = True,
@@ -363,6 +364,12 @@ def _append_skipped_tool_results(
         if emit_cancelled_hook and claim_skipped_post(tc):
             _ToolCallRef(name, {}, effective_task_id, (hook_id or _pairing_tool_call_id)(tc), []).emit_post(
                 agent, result, status="cancelled", **cancellation_metadata(agent, started=False),
+            )
+        elif hook_error_type is not None:
+            # Fork carry: a caller-supplied terminal post status for the skipped calls.
+            _ToolCallRef(name, {}, effective_task_id, (hook_id or _pairing_tool_call_id)(tc), []).emit_post(
+                agent, result, status="cancelled", error_type=hook_error_type,
+                error_message=f"Tool execution skipped. {interrupt_skip_wording(agent)}",
             )
         if flush_stage is not None:
             flushed = _flush_session_db_after_tool_progress(agent, messages, stage=f"{flush_stage} {name}")

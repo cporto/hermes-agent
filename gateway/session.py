@@ -1419,41 +1419,43 @@ class SessionStore(
         The checkpointer analog for Continue=Resume: written at interrupt-during-tool-round so a
         later "continue" rehydrates the pending tool call instead of a fresh follow-up turn. Only
         the sanitized, non-secret record is stored (pending tool calls + out-of-band partial
-        reasoning — never raw CoT in replayable form)."""
+        reasoning — never raw CoT in replayable form).
+
+        Fork carry on upstream's per-entry candidate protocol: the write lands off ``_lock`` so a
+        storage read/write never runs while the in-memory lock is held, and publishing happens
+        only after persistence (a failed clear stays retryable)."""
         from dataclasses import replace
 
         cleaned = sanitize_resume_checkpoint(checkpoint)
-        with self._lock:
-            entry = self._entry_locked(session_key)
-            if entry is None or entry.resume_checkpoint == cleaned:
-                return
-            # Publish only after persistence so a failed clear remains retryable.
-            data, generation = self._snapshot_routing_locked()
-            entry = self._entries[session_key]
-            data[session_key] = replace(entry, resume_checkpoint=cleaned).to_dict()
-            self._persist_routing_data(data, generation)
+
+        def _prepare(entry):
+            if entry.resume_checkpoint == cleaned:
+                return "noop", None, None
+            return "write", replace(entry, resume_checkpoint=cleaned).to_dict(), None
+
+        def _publish(entry, _state):
             entry.resume_checkpoint = cleaned
+            return True
+
+        self._persist_entry_candidate(session_key, _prepare, _publish)
 
     def get_resume_checkpoint(self, session_key: str) -> Optional[dict[str, Any]]:
         """Return the persisted S3 resume checkpoint for *session_key*, if any (None otherwise)."""
+        self._ensure_loaded()
         with self._lock:
-            entry = self._entry_locked(session_key)
+            entry = self._entries.get(session_key)
             return dict(entry.resume_checkpoint) if entry and entry.resume_checkpoint else None
 
     def clear_resume_checkpoint(self, session_key: str) -> bool:
         """Clear the S3 resume checkpoint for *session_key*. True if a checkpoint was removed."""
         from dataclasses import replace
 
-        with self._lock:
-            entry = self._entry_locked(session_key)
-            if entry is None or not entry.resume_checkpoint:
-                return False
-            data, generation = self._snapshot_routing_locked()
-            entry = self._entries[session_key]
-            data[session_key] = replace(entry, resume_checkpoint=None).to_dict()
-            self._persist_routing_data(data, generation)
-            entry.resume_checkpoint = None
-            return True
+        return self._persist_entry_candidate(
+            session_key,
+            lambda entry: ("abort", None, None) if not entry.resume_checkpoint
+            else ("write", replace(entry, resume_checkpoint=None).to_dict(), None),
+            lambda entry, _state: setattr(entry, "resume_checkpoint", None) or True,
+        )
 
     def set_session_yolo(self, session_key: str, enabled: Optional[bool]) -> bool:
         """Persist the lane's ``/yolo`` bypass (None: back to the launch policy); False when the key has no

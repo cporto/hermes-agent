@@ -1313,6 +1313,8 @@ def _dispatch(backend: ComputerUseBackend, action: str, args: dict[str, Any], fe
     finally:
         if spec.input:
             backend.input_fence = None
+    if spec.input and isinstance(res, ActionResult) and args.get("recovery") is not False:
+        res = _recover_refused_input(backend, action, spec, args, res, fence=fence, session_id=session_id)
     return res if isinstance(res, (str, dict)) else _maybe_follow_capture(backend, res, bool(args.get("capture_after")), fence,
                                                                          session_id=session_id, bound=bound)
 
@@ -1385,7 +1387,7 @@ def _classify_action_result(res: ActionResult) -> dict[str, Any]:
         return {"decision": "verify_fresh_state", "hint": (
             "No input was sent: the element changed since the capture. Capture again and act on the new index; "
             "do not retry at the old coordinates or with another delivery mode.")}
-    if res.effect == "suspected_noop" or not res.ok or res.code is not None:
+    if res.effect == "suspected_noop" or not res.ok or (res.code is not None and res.code != "recovered"):
         meta = res.meta if isinstance(res.meta, dict) else {}
         delivered, requested = meta.get("delivered_chars"), meta.get("requested_chars")
         if (

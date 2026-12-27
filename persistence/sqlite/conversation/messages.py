@@ -213,6 +213,7 @@ def _transcript_row(row: Mapping[str, Any]) -> TranscriptRow:
         absorbed_message_uids=row.get("absorbed_message_uids"),
         tool_call_uids=row.get("tool_call_uids"),
         tool_call_uid=row.get("tool_call_uid"),
+        attachments=row.get("attachments") or None,
         content_truncated=bool(row.get("content_truncated")),
         content_bytes=row.get("content_bytes"),
         content_chars=row.get("content_chars"),

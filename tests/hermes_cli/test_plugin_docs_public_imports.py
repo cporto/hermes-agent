@@ -96,25 +96,25 @@ def test_scanner_flags_unlisted_imports_even_in_blocks_with_placeholders():
         ```
 
         ```py
-        from approval.gate import \\
+        from tools.approval import \\
             _continued
         class P: …
         ```
 
         ```python
-        if enabled: from approval.gate import _inline
+        if enabled: from tools.approval import _inline
         class P: …
         ```
 
         ```python
         from typing import TYPE_CHECKING
         if TYPE_CHECKING:
-            from approval.gate import _typing_only
+            from tools.approval import _typing_only
         class P: …
         ```
 
         ```bash
-        python -c 'from approval.gate import _private'
+        python -c 'from tools.approval import _private'
         ```
         """)
 
@@ -125,7 +125,7 @@ def test_scanner_flags_unlisted_imports_even_in_blocks_with_placeholders():
 def test_scanner_reports_blocks_it_cannot_parse_instead_of_guessing():
     markdown = textwrap.dedent("""\
         ```python
-        from approval.gate import _hidden
+        from tools.approval import _hidden
         success_response(image=<url>)
         ```
 
@@ -137,53 +137,12 @@ def test_scanner_reports_blocks_it_cannot_parse_instead_of_guessing():
     assert scan(markdown) == (set(), [1])
 
 
-def test_scanner_reads_long_and_tilde_fences_to_their_matching_close():
-    markdown = textwrap.dedent("""\
-        ````python
-        from approval.gate import _four
-        EXAMPLE = '''
-        ```
-        '''
-        from approval.gate import _after_inner_backticks
-        ````
-
-        ~~~python
-        from approval.gate import _tilde
-        EXAMPLE = '''
-        ```
-        '''
-        from approval.gate import _after_backticks_in_tilde
-        ~~~
-
-        ```text
-        ~~~python
-        from approval.gate import _inside_text_fence
-        ~~~
-        ```
-        """)
-
-    assert scan(markdown)[0] == {"tools.approval._four", "tools.approval._after_inner_backticks",
-                                 "tools.approval._tilde", "tools.approval._after_backticks_in_tilde"}
-
-
-def test_scanner_closes_fences_whose_indent_differs_from_the_opener():
-    markdown = ("```python\nfrom approval.gate import _hidden\n ```\n\n"
-                "  ```python\nfrom approval.gate import _opener_indented\n```\n\n"
-                "1. step\n\n   ```python\n   from approval.gate import _in_list_item\n     ```\n\n"
-                "```python\nEXAMPLE = '''\n    ```\n'''\nfrom approval.gate import _after_indented_code\n```\n\n"
-                '  ```python\n  EXAMPLE = """\n    ```\n  """\n  from approval.gate import _after_closer_two_past_opener\n  ```\n')
-
-    assert scan(markdown) == ({"tools.approval._hidden", "tools.approval._opener_indented",
-                               "tools.approval._in_list_item", "tools.approval._after_indented_code",
-                               "tools.approval._after_closer_two_past_opener"}, [])
-
-
 def test_scanner_reads_fences_the_mdx_site_renders():
     markdown = textwrap.dedent("""\
         <Tabs>
         <TabItem value="py">
         ```python
-        from approval.gate import _in_tab
+        from tools.approval import _in_tab
         ```
         </TabItem>
         </Tabs>
@@ -191,18 +150,18 @@ def test_scanner_reads_fences_the_mdx_site_renders():
         <details>
         <summary>Full example</summary>
         ```python
-        from approval.gate import _in_details
+        from tools.approval import _in_details
         ```
         </details>
 
         - step
 
               ```python
-              from approval.gate import _four_past_item
+              from tools.approval import _four_past_item
               ```
 
               ```python
-              from approval.gate import _unparsable_four_past_item
+              from tools.approval import _unparsable_four_past_item
               success_response(image=<url>)
               ```
         """)

@@ -9,7 +9,7 @@ import threading
 from typing import Any, Literal, NamedTuple, Optional
 
 from agent.interrupt_compat import request_hard_interrupt
-from agent.message_metadata import mint_uid
+from session_rules.turns import mint_uid
 from tools.context import request_yield as _request_yield
 from tools.context import set_interrupt as _set_interrupt
 

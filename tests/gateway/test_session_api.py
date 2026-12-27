@@ -1574,6 +1574,9 @@ async def test_session_response_surfaces_persisted_context_usage(adapter, sessio
         assert resp.status == 200, await resp.text()
         cu = (await resp.json())["session"]["context_usage"]
     assert cu == {"used": 1200, "window": 200000, "model": "m", "threshold": 150000, "updated_at": 1.5}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("suffix", ["/chat", "/chat/stream"])
 @pytest.mark.parametrize("message, expected", [
     pytest.param("x" * 120_000 + "END", "x" * 120_000 + "END", id="string"),

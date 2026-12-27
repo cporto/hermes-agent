@@ -171,7 +171,7 @@ async def test_armed_skip_never_attempts_compression(monkeypatch, caplog):
 
     with caplog.at_level(logging.DEBUG, logger=LOGGER_NAME):
         returned = await host._hmwa_run_session_hygiene(
-            None, None, entry, "key-backoff", history, "quick", None,
+            SimpleNamespace(), None, entry, "key-backoff", history, "quick", None,
         )
     # Fail-closed: the FULL transcript comes back (payload bounding is the caller's separate concern).
     assert returned == history

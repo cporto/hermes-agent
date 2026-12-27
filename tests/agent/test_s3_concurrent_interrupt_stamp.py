@@ -87,13 +87,25 @@ def _mk_batch(completed_name, unstarted_names, done_names=(), timed_out=()):
 
 @pytest.fixture
 def _env(monkeypatch):
-    monkeypatch.setattr(te, "_unfinished_tool_result",
-                        lambda agent, ref, timed_out, timeout_s: ("[cancelled]", 0.0, None))
-    monkeypatch.setattr(te, "_commit_tool_result", _commit_noop)
-    monkeypatch.setattr(te, "_emit_tool_complete_and_risk", _noop)
-    monkeypatch.setattr(te, "_tool_progress_enabled", lambda agent: False)
-    monkeypatch.setattr(te, "_budget_for_agent", lambda agent: None)
+    from agent.tool_batch_publication import ConcurrentBatchLanding
+
+    monkeypatch.setattr(ConcurrentBatchLanding, "_commit", lambda self, index, outcome: True)
+    monkeypatch.setattr(ConcurrentBatchLanding, "_end_admission", lambda self: None)
+    monkeypatch.setattr(ConcurrentBatchLanding, "_print_console", lambda self: None)
     return monkeypatch
+
+
+def _land(agent, calls, results, timed_out=()):
+    """Drive the real commit path: ConcurrentBatchLanding.finish() owns the concurrent
+    batch's stop/continue stamping since upstream moved the per-slot loop into it."""
+    from agent.tool_batch_publication import ConcurrentBatchLanding
+
+    batch = types.SimpleNamespace(
+        parsed_calls=calls, results=results,
+        timed_out_indices=set(timed_out), timeout_s=None, admissions={},
+        gate=types.SimpleNamespace(abandon=_noop),
+    )
+    return ConcurrentBatchLanding(agent, [], "tid", batch, None).finish()
 
 
 def test_concurrent_interrupt_stamps_only_unstarted_calls(_env):
@@ -105,14 +117,7 @@ def test_concurrent_interrupt_stamps_only_unstarted_calls(_env):
     calls = [read, search, write_c]
 
     agent = _Agent()
-
-    batch = types.SimpleNamespace(
-        parsed_calls=calls,
-        results=[_Done(read), None, None],       # only read_file started+completed
-        timed_out_indices=set(),
-        timeout_s=None,
-    )
-    te._append_batch_results(agent, [], "tid", batch, None)
+    _land(agent, calls, [_Done(read), None, None])       # only read_file started+completed
 
     ck = getattr(agent, "_s3_pending_resume_checkpoint", None)
     assert ck is not None, "concurrent mid-batch interrupt must stamp a resume checkpoint"
@@ -128,13 +133,7 @@ def test_concurrent_interrupt_excludes_timed_out_slot(_env):
     a = _Parsed("read_file", {"path": "/a"})
     b = _Parsed("search_files", {"pattern": "*.py"})
     agent = _Agent()
-    batch = types.SimpleNamespace(
-        parsed_calls=[a, b],
-        results=[_Done(a), None],
-        timed_out_indices={1},   # slot b timed out, not interrupted
-        timeout_s=5.0,
-    )
-    te._append_batch_results(agent, [], "tid", batch, None)
+    _land(agent, [a, b], [_Done(a), None], timed_out={1})   # slot b timed out, not interrupted
     assert getattr(agent, "_s3_pending_resume_checkpoint", None) is None, \
         "timeout must not produce a resume checkpoint"
 
@@ -145,11 +144,5 @@ def test_concurrent_all_completed_no_stamp(_env):
     b = _Parsed("write_file", {"path": "/b"})
     agent = _Agent()
     agent._interrupt_requested = False
-    batch = types.SimpleNamespace(
-        parsed_calls=[a, b],
-        results=[_Done(a), _Done(b)],
-        timed_out_indices=set(),
-        timeout_s=None,
-    )
-    te._append_batch_results(agent, [], "tid", batch, None)
+    _land(agent, [a, b], [_Done(a), _Done(b)])
     assert getattr(agent, "_s3_pending_resume_checkpoint", None) is None

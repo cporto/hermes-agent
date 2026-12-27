@@ -20,7 +20,11 @@ def _agent():
 def _connection(agent):
     async def resolve(actor, ref):
         return None
-    authority = SimpleNamespace(resolve=resolve, agent=lambda ref: agent,
+    # upstream's stats() resolves the logical segment owner first; an authority always carries
+    # its storage handle, here one whose lineage lookup finds no row (ref passes through).
+    store = SimpleNamespace(lineage=SimpleNamespace(tip=lambda sid: sid),
+                            sessions=SimpleNamespace(get=lambda sid: None))
+    authority = SimpleNamespace(resolve=resolve, agent=lambda ref: agent, persistence=store,
                                 sessions=SimpleNamespace(get=lambda sid: SimpleNamespace()))
     return SimpleNamespace(authority=authority, actor=SimpleNamespace())
 

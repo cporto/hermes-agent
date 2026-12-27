@@ -684,6 +684,12 @@ class SessionPersistenceMixin(SessionStoreHost):
             logger.warning("Skipping invalid routing entry %r: %s", key, e)
         return None
 
+    def _entry_locked(self, session_key: str) -> Optional[SessionEntry]:
+        """Load the index and return the entry for *session_key*. Lock held.
+        Fork carry: the resume-checkpoint store methods call this."""
+        self._ensure_loaded_locked()
+        return self._entries.get(session_key)
+
     def _ensure_loaded_locked(self) -> None:
         """Load the routing index (lock held). state.db ``gateway_routing`` is primary;
         sessions.json is the legacy import for keys the DB lacks (persisted on the next _save)."""

@@ -579,7 +579,8 @@ class CuaDriverBackend(_CaptureMixin, _InputMixin, ComputerUseBackend):
         # left only pixel clicks working. The capability check stays so older drivers that shipped the vocabulary keep
         # working; drivers advertising neither (`additionalProperties: false`) must never see the property.
         idx = args.get("element_index")
-        blocked = self._invalidated_indices if name == "set_value" else self._invalidated_indices | self._write_only_indices
+        _inv = getattr(self, "_invalidated_indices", set())
+        blocked = _inv if name == "set_value" else _inv | getattr(self, "_write_only_indices", set())
         if any(args.get(k) in blocked for k in ("element_index", "from_element", "to_element")):
             return ActionResult(ok=False, action=name, code="stale_element",
                                 message="Control changed since capture. No input was sent. Capture again.")

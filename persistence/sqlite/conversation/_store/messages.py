@@ -777,6 +777,25 @@ def _row_identity(role: str, content: Any, tool_call_id: Any, tool_calls: Any) -
             json.dumps(tool_calls) if tool_calls else None)
 
 
+def _kept_prefix_length(holder: StoreHolder, live: list, messages: list[dict[str, Any]]) -> int:
+    """How many leading rows a compaction pass may keep in place.
+
+    An identical leading prefix keeps its rows (#82956). A dict whose timestamp differs from the
+    live row's is a carried copy re-stamped for a new slot (#155151): keeping the old row would
+    pin the stale timestamp as the visible identity, so the prefix stops there and upstream's
+    archive-and-reinsert path adopts it.
+    """
+    limit = 0
+    for row, msg in zip(live, messages):
+        if not row[5]:
+            break  # a pre-backfill row has no uid identity to keep: let the carry stamp a fresh one
+        ts = msg.get("timestamp")
+        if ts is not None and float(ts) != float(row[6]):
+            break
+        limit += 1
+    return _stamp_kept_live_prefix(holder, live[:limit], messages[:limit]) if limit else 0
+
+
 def _stamp_kept_live_prefix(holder: StoreHolder, live: list, messages: list[dict[str, Any]]) -> int:
     """Length of the in-order prefix of *messages* already present as the leading live rows; each
     matched message gets its existing ``_row_id`` (and ``message_uid``) stamped, as a fresh insert would set them."""
@@ -858,7 +877,7 @@ def _archive_named_rows(
     live = conn.execute(_LIVE_IDENTITY_SQL, (session_id, len(compacted_messages) + 1)).fetchall()
     # Only a pure no-op pass keeps rows in place: any carried/held/tail work means the contract rewinds or archives
     # those originals, so a row it names must never be kept live.
-    kept = 0 if (carried_messages or tail_count > 0) else _stamp_kept_live_prefix(holder, live, compacted_messages)
+    kept = 0 if (carried_messages or tail_count > 0) else _kept_prefix_length(holder, live, compacted_messages)
     kept_ids = [int(row[0]) for row in live[:kept]]
     kept_set = set(kept_ids)
     kept_tool_calls = sum(_tool_calls_len(row[4], scalar=1) for row in live[:kept])
@@ -872,24 +891,30 @@ def _archive_named_rows(
     clone_ids = [row_id for row_id in unseen if row_id not in carried_unseen]
     tail_below = tail_count - _carried_tail_slots(carried_unseen, len(compacted_messages), tail_count)
     tail_below -= _edited_tail_slots(conn, clone_ids, compacted_messages, tail_count, carried_unseen)
-    rewind_ids = list(carried_ids)
+    rewind_ids = [row_id for row_id in carried_ids if row_id not in kept_set]
     if tail_below > 0:
         rewind_ids += _tail_originals(covered_active, tail_below, merged_away)
     # A weak claim (a rewritten carry naming the row) is archived as compacted history, never rewound out of display.
     rewind_ids += [row_id for row_id in unseen if row_id not in weak_claims]
     rewind_ids = list(dict.fromkeys(rewind_ids))
     last_summarised_ts = _max_active_timestamp(conn, session_id, rewind_ids)
-    _carry_uid_timestamps(holder, conn, session_id, compacted_messages, exclude_ids=clone_ids, replacements=replacements)
+    _carry_uid_timestamps(holder, conn, session_id, compacted_messages[kept:],
+                          exclude_ids=tuple(dict.fromkeys(kept_ids + clone_ids)), replacements=replacements)
     if rewind_ids:
         placeholders = _placeholders(rewind_ids)
         conn.execute(
             "UPDATE messages SET active = 0, compacted = 0 "
             f"WHERE session_id = ? AND id IN ({placeholders})",
             [session_id, *rewind_ids])
-    conn.execute(_ARCHIVE_ACTIVE_SQL, (session_id,))
-    _stamp_compaction_summary_timestamps(compacted_messages, last_summarised_ts, _min_timestamp(conn, clone_ids))
+    if kept_ids:
+        conn.execute(f"{_ARCHIVE_ACTIVE_SQL} AND id NOT IN ({_placeholders(kept_ids)})", [session_id, *kept_ids])
+    else:
+        conn.execute(_ARCHIVE_ACTIVE_SQL, (session_id,))
+    _stamp_compaction_summary_timestamps(compacted_messages[kept:], last_summarised_ts, _min_timestamp(conn, clone_ids))
     inserted, tool_calls_total = _insert_message_rows(
-        holder, conn, session_id, compacted_messages, originals=originals)
+        holder, conn, session_id, compacted_messages[kept:], originals=originals)
+    inserted += kept  # the preserved leading prefix stays active and counts toward the returned ACTIVE count
+    tool_calls_total += kept_tool_calls
     if clone_ids:
         _ids, unseen_tool_calls = _tail_rows_after_watermark(holder,
             conn,
@@ -998,6 +1023,16 @@ def _archive_and_compact_on_conn(
             conn, session_id, compacted_messages, proved[0], tail_count=tail_count,
             carried_messages=carried_messages, patched_model_config=patched_model_config, patch=patch,
             merged_away=proved[1], originals=originals, legacy=legacy, replacements=replacements)
+    # #82956: the in-order prefix of compacted_messages already present verbatim as the leading live rows
+    # (the no-op / "method:none" case, N -> N) keeps its rows in place (id and message_uid stamped,
+    # still active) instead of being archived and re-inserted, which doubled the stored rows per pass.
+    live = conn.execute(_LIVE_IDENTITY_SQL, (session_id, len(compacted_messages) + 1)).fetchall()
+    # Only a pure no-op pass keeps rows in place: any carried/held/tail work means the contract rewinds or archives
+    # those originals, so a row it names must never be kept live.
+    kept = 0 if (carried_messages or tail_count > 0) else _kept_prefix_length(holder, live, compacted_messages)
+    kept_ids = [int(row[0]) for row in live[:kept]]
+    kept_set = set(kept_ids)
+    kept_tool_calls = sum(_tool_calls_len(row[4], scalar=1) for row in live[:kept])
     tail_ids: list[int] = [] if watermark is None else [int(row["id"]) for row in conn.execute(
         "SELECT id FROM messages WHERE session_id = ? AND active = 1 AND id > ? ORDER BY id",
         (session_id, int(watermark))).fetchall() if int(row["id"]) not in kept_set]
@@ -1022,7 +1057,7 @@ def _archive_and_compact_on_conn(
              int(tail_below) + _uncounted_merged_rows(compacted_messages[-int(tail_count):]))).fetchall()]
     # A weak claim (a rewritten carry naming the row) is archived as compacted history, never rewound out of display.
     rewind_ids += [row_id for row_id in tail_ids if row_id not in weak_claims]
-    rewind_ids = list(dict.fromkeys(rewind_ids))
+    rewind_ids = [row_id for row_id in dict.fromkeys(rewind_ids) if row_id not in kept_set]
     last_summarised_ts = _max_active_timestamp(conn, session_id, rewind_ids)
     _carry_uid_timestamps(holder, conn, session_id, compacted_messages, exclude_ids=clone_ids, replacements=replacements)
     if rewind_ids:
@@ -1035,9 +1070,11 @@ def _archive_and_compact_on_conn(
         conn.execute(f"{_ARCHIVE_ACTIVE_SQL} AND id NOT IN ({_placeholders(kept_ids)})", [session_id, *kept_ids])
     else:
         conn.execute(_ARCHIVE_ACTIVE_SQL, (session_id,))
-    _stamp_compaction_summary_timestamps(compacted_messages, last_summarised_ts, _min_timestamp(conn, clone_ids))
+    _stamp_compaction_summary_timestamps(compacted_messages[kept:], last_summarised_ts, _min_timestamp(conn, clone_ids))
     inserted, tool_calls_total = _insert_message_rows(
-        holder, conn, session_id, compacted_messages, originals=originals)
+        holder, conn, session_id, compacted_messages[kept:], originals=originals)
+    inserted += kept  # the preserved leading prefix stays active and counts toward the returned ACTIVE count
+    tool_calls_total += kept_tool_calls
     if clone_ids:
         _clone_message_rows(holder, conn, clone_ids)
         inserted += len(clone_ids)
@@ -1214,7 +1251,6 @@ def _dedupe_display_generations(holder: StoreHolder, rows, *, drop_removed: bool
     seen: dict[tuple[Any, ...], Any] = {}
     first_id: dict[tuple[Any, ...], int] = {}
     uid_key: dict[Any, tuple[Any, ...]] = {}  # message_uid -> the display key of its first copy
-    restamped, earliest = {}, {}  # the re-stamped-copy heal (fold_restamped_copy)
     removed: dict[Any, bool] = {}  # copy identity -> its newest copy is removed (rows come in id order)
     identities: dict[tuple[Any, ...], Optional[list[Any]]] = {}
     removed_ts: set[Any] = set()
