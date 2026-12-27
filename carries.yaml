@@ -117,9 +117,12 @@
   pattern: 'attachments'
   files:
     - persistence/workers/vocabulary.py
+    - persistence/sqlite/conversation/_store/messages.py
+    - persistence/sqlite/conversation/_store/messages_sql.py
   tests:
     - tests/gateway/test_managed_worker_images.py
     - tests/e2e/core/kanban/test_kanban_worker_contract.py
+    - tests/persistence_sqlite/conversation/test_fork_carries_complete_usage_attachments.py
 
 - name: mercury-routes
   pattern: 'saved-prompts|context_window'
@@ -129,11 +132,14 @@
     - tests/gateway/test_api_server.py
     - tests/gateway/test_context_window_runtime.py
 
-- name: compaction-copy-timestamp-carry
-  # Hand-port of upstream #155151 core (98451e19046, 5e8cdc123e1, 6dd2073243e):
-  # pre-archive timestamp carry with exclude_ids, summary stamping helpers, uid race-claim,
-  # re-stamped-copy read heal. Our fork's kept-prefix carry sits in the same functions.
-  pattern: '_stamp_compaction_summary_timestamps|exclude_ids'
+- name: compaction-kept-prefix-carry
+  # The #155151 core (pre-archive timestamp carry, exclude_ids, summary stamping helpers,
+  # uid race-claim, re-stamped-copy read heal) is upstream as of v1.1.1. What the fork still
+  # adds: _kept_prefix_length, which stops the kept leading prefix at a row whose live
+  # timestamp differs from the carried dict (a re-stamped copy), so the prefix is only kept
+  # for genuinely identical rows; the kept ids then go into _carry_uid_timestamps' exclude_ids
+  # beside clone_ids. _LIVE_IDENTITY_SQL carries the timestamp column this comparison reads.
+  pattern: '_kept_prefix_length|timestamp FROM messages'
   files:
     - persistence/sqlite/conversation/_store/messages.py
     - persistence/sqlite/conversation/_store/messages_sql.py
