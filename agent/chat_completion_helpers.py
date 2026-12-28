@@ -51,7 +51,7 @@ from session_rules.turns import _IMAGE_PART_TYPES, flatten_message_text
 from agent.message_metadata import PERSISTENCE_ONLY_MESSAGE_FIELDS, append_message, data_use_requirement, stamp_message_timestamp
 from agent.message_sanitization import (
     _sanitize_messages_surrogates, _sanitize_surrogates, _repair_tool_call_arguments,
-    normalize_finish_reason as _normalize_finish_reason, strip_images_for_rejecting_model,
+    normalize_finish_reason as _normalize_finish_reason, sanitize_outbound_kwargs, strip_images_for_rejecting_model,
 )
 from agent.reasoning_summaries import (append_streamed_reasoning_detail, redact_reasoning_fields,
     separate_glued_reasoning_blocks, streamed_reasoning_detail_text)

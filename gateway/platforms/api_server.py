@@ -5217,7 +5217,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         self, chat_id: str, command: str, session_key: str, description: Optional[str] = None,
         metadata: Optional[dict[str, Any]] = None, allow_permanent: bool = True,
         allow_session: bool = True, smart_denied: bool = False,
-        request_id: Optional[str] = None,
+        request_id: Optional[str] = None, audience: str = "",
     ) -> SendResult:
         """Publish the approval card as an ``approval.request`` event on every live run of
         ``chat_id``. With no live run the approval already sits in approval.gate and
