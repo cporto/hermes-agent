@@ -38,3 +38,24 @@ class TestCodingVerifyGuidance:
     def test_opt_out_via_config(self):
         off = {"agent": {"verify_guidance": False}}
         assert verify_hooks.coding_verify_guidance(off) is None
+
+
+class TestPreVerifyEveryTurn:
+    """The pre_verify hook is consulted on a turn that edited no files (carry: preverify-every-turn)."""
+
+    def test_hook_consulted_without_file_edits(self):
+        from unittest.mock import patch
+
+        from agent import turn_stop_gates
+
+        class _Agent:
+            _turn_file_mutation_paths = set()
+
+        with (
+            patch("hermes_cli.lifecycle.has_hook", return_value=True),
+            patch("hermes_cli.plugins.get_pre_verify_continue_message", return_value="NUDGE"),
+            patch("agent.verify_hooks.max_verify_nudges", return_value=3),
+        ):
+            assert turn_stop_gates._pre_verify_nudge(_Agent(), "want me to build it?", 0) == "NUDGE"
+            # the nudge budget still bounds the loop
+            assert turn_stop_gates._pre_verify_nudge(_Agent(), "want me to build it?", 3) is None

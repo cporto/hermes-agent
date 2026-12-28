@@ -154,6 +154,18 @@
   tests:
     - tests/gateway/test_session_row_facts.py
 
+- name: preverify-every-turn
+  # pre_verify is consulted on every turn end, edited files or not, so a reply that
+  # parks work on a later turn gets nudged even on a command-only turn. Hook itself
+  # lives at ~/.hermes/scripts/turn-end-nudge.py and stays silent unless its tail
+  # rules match.
+  pattern: 'pre_verify'
+  files:
+    - agent/turn_stop_gates.py
+    - tests/agent/test_verify_hooks.py
+  tests:
+    - tests/agent/test_verify_hooks.py
+
 - name: media-stream-inlining
   pattern: '_MediaStreamBuffer'
   files:
