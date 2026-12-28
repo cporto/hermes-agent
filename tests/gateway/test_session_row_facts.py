@@ -178,3 +178,34 @@ async def test_list_sessions_reports_pending_clarify(adapter, session_db):
             assert pending["clarify_id"] == clarify_id
     finally:
         _drop_clarify(key)
+
+
+@pytest.mark.asyncio
+async def test_list_sessions_reports_pending_approval_under_run_id(adapter, session_db):
+    """A live session chat/stream parks its approval under the RUN id, not the session key."""
+    import time
+    sid = seed_session(session_db, "approval-run-id-session", "api_server")
+    run_id = f"run_{uuid.uuid4().hex}"
+    adapter._run_approval_sessions[run_id] = run_id
+    adapter._run_statuses[run_id] = {
+        "session_id": sid, "status": "waiting_for_approval", "created_at": time.time(),
+    }
+    _park_approval(run_id, {"command": "pkill -9 -f nothing", "request_id": "req-run-1"})
+    try:
+        app = _create_session_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            resp = await cli.get("/api/sessions")
+            assert resp.status == 200
+            rows = _rows_by_id(await resp.json())
+            assert rows[sid]["pending"] == {
+                "kind": "approval", "text": "pkill -9 -f nothing", "request_id": "req-run-1",
+            }
+            _drop_approval(run_id)
+            resp2 = await cli.get("/api/sessions")
+            assert resp2.status == 200
+            rows2 = _rows_by_id(await resp2.json())
+            assert rows2[sid].get("pending") is None
+    finally:
+        _drop_approval(run_id)
+        adapter._run_approval_sessions.pop(run_id, None)
+        adapter._run_statuses.pop(run_id, None)

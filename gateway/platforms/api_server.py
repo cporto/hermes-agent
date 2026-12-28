@@ -2829,7 +2829,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             _ch = _changes.get(_sid)
             if _ch:
                 _s["changes"] = _ch
-            _pd = pending_card(_sid)
+            _pd = pending_card(_sid, _adapter=self)
             if _pd:
                 _s["pending"] = _pd
 
@@ -5206,6 +5206,40 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         metadata: Optional[dict[str, Any]] = None) -> SendResult:
         """Not used — the HTTP request/response cycle handles delivery directly."""
         return SendResult(success=False, error="API server uses HTTP request/response, not send()")
+
+    @classmethod
+    def supports_exec_approval_buttons(cls) -> bool:
+        """api_server delivers approvals as ``approval.request`` cards on the session SSE
+        stream (plus the session row's ``pending`` card), not as chat messages."""
+        return True
+
+    async def send_exec_approval(
+        self, chat_id: str, command: str, session_key: str, description: Optional[str] = None,
+        metadata: Optional[dict[str, Any]] = None, allow_permanent: bool = True,
+        allow_session: bool = True, smart_denied: bool = False,
+        request_id: Optional[str] = None,
+    ) -> SendResult:
+        """Publish the approval card as an ``approval.request`` event on every live run of
+        ``chat_id``. With no live run the approval already sits in approval.gate and
+        surfaces as the session row's ``pending`` card (POST /api/sessions/{id}/approval),
+        so the card is always delivered — never routed through ``send()``."""
+        from gateway.platforms.api_server_run_idempotency import TERMINAL_STATUSES
+        payload = {
+            "command": command, "description": description, "smart_denied": smart_denied,
+            "allow_session": allow_session, "allow_permanent": allow_permanent,
+            "request_id": request_id,
+        }
+        fallback_id = f"msg_{uuid.uuid4().hex}"
+        delivered_id = fallback_id
+        for run_id, status in self._run_statuses.items():  # ty: ignore[missing-attribute] -- injected by _api_runs._initialize_run_state(self) in __init__
+            if status.get("session_id") != chat_id or status.get("status") in TERMINAL_STATUSES:
+                continue
+            events = self._run_session_event_queues.get(run_id)  # ty: ignore[missing-attribute] -- injected by _api_runs._initialize_run_state(self) in __init__
+            if events is None:
+                continue
+            delivered_id = status.get("message_id") or fallback_id
+            events.enqueue("approval.request", _approval_request_event(run_id, payload, message_id=delivered_id))
+        return SendResult(success=True, message_id=delivered_id)
 
     async def send_clarify(self, chat_id: str, question: str, choices: Optional[list],
                            clarify_id: str, session_key: str,
