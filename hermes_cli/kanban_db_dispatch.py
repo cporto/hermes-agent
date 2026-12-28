@@ -2017,6 +2017,21 @@ def _run_reclaim_phase(
     result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
 
 
+def _has_pending_dispatch_work(conn: sqlite3.Connection) -> bool:
+    """True when the board has unclaimed work waiting to dispatch this tick."""
+    if conn.execute(
+        "SELECT 1 FROM tasks WHERE status = ? AND claim_lock IS NULL LIMIT 1",
+        ("ready",),
+    ).fetchone():
+        return True
+    if review_dispatch_enabled() and conn.execute(
+        "SELECT 1 FROM tasks WHERE status = ? AND claim_lock IS NULL LIMIT 1",
+        ("review",),
+    ).fetchone():
+        return True
+    return False
+
+
 def _tick_spawn_budget(
     conn: sqlite3.Connection,
     result: DispatchResult,
@@ -2062,18 +2077,20 @@ def _tick_spawn_budget(
     pressure = _memory_pressure_level()
     if pressure == "critical":
         result.memory_pressure = pressure
-        _kb._log.warning(
-            "kanban dispatch: system memory pressure is critical; "
-            "spawning no new workers this tick (deferred, not dropped)"
-        )
+        if _has_pending_dispatch_work(conn):
+            _kb._log.warning(
+                "kanban dispatch: system memory pressure is critical; "
+                "spawning no new workers this tick (deferred, not dropped)"
+            )
         return False, None
     if pressure == "elevated":
         result.memory_pressure = pressure
         if spawn_budget is None or spawn_budget > 1:
-            _kb._log.warning(
-                "kanban dispatch: system memory pressure is elevated; "
-                "limiting to at most 1 new worker this tick"
-            )
+            if _has_pending_dispatch_work(conn):
+                _kb._log.warning(
+                    "kanban dispatch: system memory pressure is elevated; "
+                    "limiting to at most 1 new worker this tick"
+                )
             spawn_budget = 1
     return True, spawn_budget
 
