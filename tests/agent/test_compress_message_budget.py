@@ -24,7 +24,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from agent.compression_facade import CompressionFacadeMixin
+from agent.compaction.turn.runtime_bridge import CompressionFacadeMixin
 from agent.conversation_compression import CompressionCommitFence, _resolve_compress_call
 from agent.context_compressor import ContextCompressor
 

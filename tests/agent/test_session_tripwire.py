@@ -33,7 +33,7 @@ sys.path.insert(0, str(REPO))
 
 cc = importlib.import_module("agent.context_compressor")
 tcc = importlib.import_module("agent.compaction.turn.preflight_flow")
-from agent.context_compressor_refill import RefillWatch
+from agent.compaction.attempt import RefillWatch
 
 
 class _StubCompressor:
