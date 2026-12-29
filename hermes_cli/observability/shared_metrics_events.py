@@ -57,6 +57,13 @@ def record_tool_search(*, scope: str, hits: int, outcome: str) -> None:
     _emit(contract.TOOL_SEARCH_MARK, tool_search_fields, scope=scope, hits=hits, outcome=outcome)
 
 
+def record_routine_offer(*, event: str, surface: str) -> None:
+    """One offer to repeat a finished task on a schedule: ``shown``, then ``accepted`` or ``declined``."""
+    from .shared_metrics_experiments import routine_offer_fields
+
+    _emit(contract.ROUTINE_OFFER_METRIC, routine_offer_fields, event=event, surface=surface)
+
+
 def record_compression(
     *, trigger: str, outcome: str, tokens_before: int | None, context_length: int | None,
     failure_class: str | None = None,
@@ -92,7 +99,7 @@ def _structural_no_op_classes() -> frozenset[str]:
     _STRUCTURAL_NO_OP_CLASSES): an attempt carrying one is "ignored" — neither failed nor skipped, so
     no compression row is recorded at all (a session that simply has nothing eligible to compress must
     not read as broken, and the backoff outside owns the retry spacing)."""
-    from agent.compaction_events import _STRUCTURAL_NO_OP_CLASSES
+    from agent.compaction.compaction_events import _STRUCTURAL_NO_OP_CLASSES
 
     return _STRUCTURAL_NO_OP_CLASSES
 

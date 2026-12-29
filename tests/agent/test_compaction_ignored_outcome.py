@@ -11,8 +11,8 @@ import json
 
 import pytest
 
-from agent import compaction_events
-from agent.compaction_events import (
+from agent.compaction import compaction_events
+from agent.compaction.compaction_events import (
     ATTEMPT_MARK,
     _OUTCOMES,
     _STRUCTURAL_NO_OP_CLASSES,

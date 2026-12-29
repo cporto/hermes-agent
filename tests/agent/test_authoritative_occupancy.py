@@ -8,7 +8,7 @@ exceeds the window on long sessions (false >100%), and a frozen used=0 read as 0
 
 from unittest.mock import MagicMock
 
-from agent.context_breakdown import get_authoritative_occupancy
+from agent.compaction.context_breakdown import get_authoritative_occupancy
 
 def test_returns_compressor_last_prompt_tokens_clamped_to_window():
     """(a) Occupancy comes from the compressor, clamped to the context window."""

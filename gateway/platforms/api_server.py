@@ -398,7 +398,7 @@ def _valid_client_message_id(value: Any) -> Optional[str]:
 def _project_client_message(message: dict[str, Any]) -> dict[str, Any]:
     """Strip compaction scaffolding: standalone handoffs become hidden empty rows (stable
     ids), merged handoffs keep only the real prior-tail content; inherited tool calls dropped."""
-    from agent.compaction_display import (
+    from agent.compaction.compaction_display import (
         _COMPACTION_INTERNAL_FIELDS, project_compaction_message_for_display)
     _steer_projected = _project_steer_for_display(message)
     if _steer_projected is not None:
@@ -1821,11 +1821,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
 
     def _bind_declared_conversation(
         self, session_id: Optional[str], gateway_session_key: Optional[str]) -> None:
-        """Record the declared conversation key on the session row (AIAgent writes it unkeyed);
-        ``include_compression_ancestors`` covers a mid-turn rotation. UPDATE: no-op w/o a row.
+        """Record the declared conversation key on the session row (AIAgent writes it unkeyed).
 
-        ``include_compression_ancestors`` carries the key up a mid-turn compression rotation so the pre- and
-        post-rotation rows of one conversation share it, while that same walk deliberately stops at
+        ``include_compression_ancestors`` carries the key up a compression lineage (an adopted continuation an
+        older build published) so every row of one conversation shares it, while that walk deliberately stops at
         ``/branch``, delegate and tool children (#79161). The statement is an UPDATE, so it is a harmless
         no-op on a turn that failed before the row was created.
         """
@@ -4614,13 +4613,11 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         usage = {"input_tokens": getattr(agent, "session_prompt_tokens", 0) or 0,
                  "output_tokens": getattr(agent, "session_completion_tokens", 0) or 0,
                  "total_tokens": getattr(agent, "session_total_tokens", 0) or 0}
-        # Effective session id lets callers track compression-triggered rotations.
-        # (#16938)
+        # Effective session id lets callers follow an adopted compression continuation (#16938).
         _eff_sid = getattr(agent, "session_id", session_id)
         if isinstance(_eff_sid, str) and _eff_sid:
             result["session_id"] = _eff_sid
-        # _compressed tells _build_response_conversation_history to store the compacted
-        # transcript as-is (rotation changes session_id; in-place compaction sets a flag).
+        # _compressed: store the transcript as-is (an adopted continuation changes the id; in-place sets a flag).
         _session_rotated = isinstance(_eff_sid, str) and isinstance(session_id, str) and _eff_sid != session_id
         if getattr(agent, "_last_compaction_in_place", False) or _session_rotated:
             result["_compressed"] = True
@@ -4845,7 +4842,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                     # (session_prompt_tokens / input_tokens) that reads false >100% on long sessions
                     # or a frozen 0% occupancy. Best-effort: a metadata write must never break the turn.
                     try:
-                        from agent.context_breakdown import get_authoritative_occupancy
+                        from agent.compaction.context_breakdown import get_authoritative_occupancy
                         _occ = get_authoritative_occupancy(agent) or {}
                         _ctx_used = _occ.get("context_used")
                         _ctx_win = int(_occ.get("context_max") or 0)
@@ -4896,11 +4893,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                         _clear_turn_process_ownership(agent)
                         self._shutdown_interruptible_agents.pop(id(agent), None)
                         self._memory_sessions.checkin(agent)
-                        # Bind the declared key to the row the turn actually ended on
-                        # (agent.session_id carries a mid-turn rotation). Opt-in per route.
-                        # Record the declared conversation on the row the turn actually ended on —
-                        # ``agent.session_id`` already carries a mid-turn compression rotation (#16938), so
-                        # the next reply resolves the live transcript rather than its retired parent.
+                        # Record the declared conversation on the row the turn ended on (#16938).
                         # Opt-in: only the routes that resolve their session id from the declared key
                         # (/v1/responses, /v1/runs) record one, so no other caller's rows change shape.
                         if bind_declared_conversation:

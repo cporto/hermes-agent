@@ -38,7 +38,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(REPO))
 
-tcc = importlib.import_module("agent.turn_context_compaction")
+tcc = importlib.import_module("agent.compaction.turn.preflight_flow")
 
 
 class _TokenOnlyEngine:
@@ -193,7 +193,7 @@ def test_host_fire_logs_reason(caplog):
 
     eng = _TokenOnlyEngine()
     agent = _Agent(spend_limit=6.0)
-    with caplog.at_level(logging.INFO, logger="agent.turn_context_compaction"):
+    with caplog.at_level(logging.INFO, logger="agent.compaction.turn.preflight_flow"):
         tcc._should_compress_with_tripwires(
             eng, 5_000, 10, 6.0, agent=agent, session_id="sess-9")
     assert any("Tripwire" in r.message and "6.00" in r.message for r in caplog.records), (

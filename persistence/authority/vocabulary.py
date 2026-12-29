@@ -84,11 +84,11 @@ def retry_input(payload: Any) -> Any:
     send and its retry is still the same request. ``approval_session_key`` is a turn-unique run id
     minted fresh on every HTTP request (a new ``chatcmpl-*`` id) and bound by the native producer;
     it must not count toward identity, or a retry carrying the same Idempotency-Key could never match
-    its first admission. An upgrade between send and retry can also change the negotiated reply
-    format: keep the first admission's values but omit both from its digest. HUD and live voice carry
-    distinct user intent and still participate in the comparison. The stored payload keeps both
-    stamps; a payload without either (or a non-dict) is returned as is, so the digests of rows
-    written before the stamps existed do not change."""
+    its first admission. An upgrade between send and retry can also change the negotiated fields
+    (reply format, ``hud_origin``): keep the first admission's values but omit both from its digest.
+    HUD and live voice carry distinct user intent and still participate in the comparison. The
+    stored payload keeps all its stamps; a payload without any (or a non-dict) is returned as is, so
+    the digests of rows written before the stamps existed do not change."""
     if not isinstance(payload, dict):
         return payload
     # Drop the per-request approval_session_key from api_turn_v1 (native producer binds at accept).
@@ -99,7 +99,7 @@ def retry_input(payload: Any) -> Any:
     surface = payload.get("surface_v1")
     if not isinstance(surface, dict) or not surface:
         return payload
-    rest = {key: value for key, value in surface.items() if key != "client"}
+    rest = {key: value for key, value in surface.items() if key not in ("client", "hud_origin")}
     if rest.get("surface") in REPLY_SURFACES:
         del rest["surface"]
     return {key: value for key, value in payload.items() if key != "surface_v1"} | ({"surface_v1": rest} if rest else {})

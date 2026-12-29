@@ -32,7 +32,7 @@ REPO = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(REPO))
 
 cc = importlib.import_module("agent.context_compressor")
-tcc = importlib.import_module("agent.turn_context_compaction")
+tcc = importlib.import_module("agent.compaction.turn.preflight_flow")
 from agent.context_compressor_refill import RefillWatch
 
 

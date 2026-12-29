@@ -166,7 +166,7 @@ def _engine(threshold=10_000, blocked=False):
 
 
 def test_second_meter_fire_warns_rotation():
-    tcc = importlib.import_module("agent.turn_context_compaction")
+    tcc = importlib.import_module("agent.compaction.turn.preflight_flow")
     eng = _engine()
     agent = _WarnAgent()
     # First fire at $6: no escalation warning.
@@ -182,7 +182,7 @@ def test_second_meter_fire_warns_rotation():
 
 
 def test_first_meter_fire_does_not_warn():
-    tcc = importlib.import_module("agent.turn_context_compaction")
+    tcc = importlib.import_module("agent.compaction.turn.preflight_flow")
     eng = _engine()
     agent = _WarnAgent()
     assert tcc._should_compress_with_tripwires(eng, 5_000, 10, 6.0, agent=agent) is True
@@ -190,7 +190,7 @@ def test_first_meter_fire_does_not_warn():
 
 
 def test_escalation_skipped_when_no_agent():
-    tcc = importlib.import_module("agent.turn_context_compaction")
+    tcc = importlib.import_module("agent.compaction.turn.preflight_flow")
     eng = _engine()
     # No agent kwarg at all: token-only path, must not raise.
     assert tcc._should_compress_with_tripwires(eng, 5_000) is False
