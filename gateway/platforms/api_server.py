@@ -2710,6 +2710,15 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                         "threshold": _cu.get("threshold") or 0,
                         "updated_at": _cu.get("updated_at"),
                     }
+        # Who created the session (probe / browser / script), recorded at creation; absent for
+        # rows created before the provenance store existed. A "browser" row is the user's chat.
+        try:
+            from gateway.session_provenance import lookup_client
+            _created_via = lookup_client(session.get("id"))
+            if _created_via:
+                payload["created_via"] = _created_via
+        except Exception:
+            pass
         return payload
 
     @staticmethod
@@ -2910,6 +2919,14 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 f"Session was deleted; its id cannot be reused: {session_id}", 409, code="session_deleted")
         except (TitleConflict, CanonicalTitleLocked) as exc:
             return _error_response(str(exc), 400, code="invalid_title")
+        # Who created it: a browser chat and a script probe look identical in the row, so the
+        # request that made the row says which (best-effort; never fails the create).
+        try:
+            from gateway.session_provenance import record_creation
+            record_creation(session_id, user_agent=request.headers.get("User-Agent"),
+                            declared=request.headers.get("X-Hermes-Client"))
+        except Exception:
+            logger.debug("session provenance not recorded for %s", session_id, exc_info=True)
         return web.json_response({"object": "hermes.session", "session": await self._session_response(session)}, status=201)
 
     @_require_auth

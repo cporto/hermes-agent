@@ -1594,3 +1594,36 @@ async def test_session_chat_delivers_long_messages_whole(adapter, session_db, su
             assert resp.status == 200, await resp.text()
             await resp.read()
     assert mock_run.call_args.kwargs["user_message"] == expected
+
+
+def test_classify_client_from_user_agent_and_declared_header():
+    """Creation provenance: a declared client wins; otherwise the User-Agent decides."""
+    from gateway.session_provenance import classify_client
+    assert classify_client("Mozilla/5.0 (Macintosh) AppleWebKit/605.1.15 Safari/605.1.15", "probe") == "probe"
+    assert classify_client("Python-urllib/3.14", "probe") == "probe"
+    assert classify_client("Mozilla/5.0 (Macintosh) AppleWebKit/605.1.15 Safari/605.1.15") == "browser"
+    assert classify_client("Python-urllib/3.14") == "script"
+    assert classify_client("curl/8.4.0") == "script"
+    assert classify_client("") == "unknown"
+    assert classify_client(None, "bogus") == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_create_session_records_who_created_it(adapter, session_db):
+    """The creator's client class is recorded at creation and surfaced as created_via."""
+    app = _create_session_app(adapter)
+    async with TestClient(TestServer(app)) as cli:
+        probe = await cli.post("/api/sessions", json={"id": "prov-probe"}, headers={"X-Hermes-Client": "probe"})
+        assert probe.status == 201, await probe.text()
+        assert (await probe.json())["session"]["created_via"] == "probe"
+        browser = await cli.post(
+            "/api/sessions", json={"id": "prov-browser"},
+            headers={"User-Agent": "Mozilla/5.0 (Macintosh) AppleWebKit/605.1.15 Safari/605.1.15"})
+        assert browser.status == 201, await browser.text()
+        assert (await browser.json())["session"]["created_via"] == "browser"
+        script = await cli.post("/api/sessions", json={"id": "prov-script"}, headers={"User-Agent": "curl/8.4.0"})
+        assert script.status == 201, await script.text()
+        assert (await script.json())["session"]["created_via"] == "script"
+        got = await cli.get("/api/sessions/prov-browser")
+        assert got.status == 200, await got.text()
+        assert (await got.json())["session"]["created_via"] == "browser"
