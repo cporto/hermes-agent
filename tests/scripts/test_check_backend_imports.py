@@ -61,6 +61,16 @@ def test_backend_import_outside_the_storage_layer_fails(tmp_path, source):
     assert "persistence_assembly" in result.stdout
 
 
+def test_the_managed_runtime_tree_is_skipped_like_a_venv(tmp_path):
+    _write(tmp_path, {".hermes-runtime/python/gen-x/lib/dump.py": "from persistence.sqlite import SQLiteBackend\n"})
+    assert _run(tmp_path).returncode == 0
+
+    _write(tmp_path, {"pkg/app.py": "from persistence.sqlite import SQLiteBackend\n"})
+    result = _run(tmp_path)
+    assert result.returncode == 1, result.stdout
+    assert "pkg/app.py:1" in result.stdout
+
+
 @pytest.mark.parametrize("rel", [
     "persistence/sqlite/conversation/messages.py",
     "persistence/assembly_helpers.py",
