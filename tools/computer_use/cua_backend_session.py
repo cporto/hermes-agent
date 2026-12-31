@@ -180,6 +180,11 @@ def _is_ended_session_result(result: Any) -> bool:
     return ("session" in message and "start_session" in message
             and ("has ended" in message or "session ended" in message))
 
+def _is_daemon_relaunch_error_text(text: str) -> bool:
+    """True for cua-driver's `mcp` proxy connect error when no daemon answers and its hard-coded
+    /Applications/CuaDriver.app relaunch fails (that path is intentionally absent on this host)."""
+    return "reconnecting to daemon" in text and "CuaDriver.app" in text
+
 
 class _CuaDriverSession:
     """Holds the mcp ClientSession. Spawned lazily; re-entered on drop. Lifecycle ownership: one long-running
@@ -198,6 +203,7 @@ class _CuaDriverSession:
     # call_tool. Class-level default: tests that bypass __init__ see healthy.
     # See #74799.
     _timeout_suspect = False
+    _daemon_restarts = 0
 
     notebook_start = False
 
@@ -223,6 +229,7 @@ class _CuaDriverSession:
         # rejection without recursive call_tool re-entry or backend-owned state (#71166).
         self._declared_session_id: Optional[str] = None
         self._transport_generation, self._transport_reset_callback = 0, None
+        self._daemon_restarts = 0
 
     async def _lifecycle_coro(self) -> None:
         """Owns the stdio MCP contexts: open, signal ready, block on shutdown, clean up — all in one task."""
@@ -571,6 +578,8 @@ class _CuaDriverSession:
                 logger.warning("cua-driver MCP transport failed on %s (%s); "
                                "falling back to CLI transport", name, e)
                 return self._call_tool_via_cli(name, args, timeout)
+            if _is_daemon_relaunch_error_text(str(e)):
+                return self._recover_dead_daemon(name, args, timeout, e)
             if not self._is_closed_session_error(e):
                 raise
             try:
@@ -584,6 +593,9 @@ class _CuaDriverSession:
             if name not in self._TRANSPORT_REPLAY_SAFE_TOOLS:
                 return _outcome_unknown(name, e, "transport_outcome_unknown")
             result = self._bridge.run(self._call_tool_async(name, args), timeout=timeout)
+        if (isinstance(result, dict) and result.get("isError") is True
+                and _is_daemon_relaunch_error_text(_logical_error_text(result))):
+            return self._recover_dead_daemon(name, args, timeout, RuntimeError(_logical_error_text(result)))
         # Remember only a SUCCESSFULLY declared identity: no stale recovery state.
         declared_id, ok = args.get("session"), result.get("isError") is not True
         if name == "start_session" and ok and isinstance(declared_id, str) and declared_id:
@@ -599,3 +611,42 @@ class _CuaDriverSession:
         elif name == "end_session" and ok and declared_id == self._declared_session_id:
             self._declared_session_id = None
         return result
+
+    _DAEMON_RESTART_CAP = 3
+
+    def _recover_dead_daemon(self, name: str, args: dict[str, Any], timeout: float,
+                             detail: Exception) -> dict[str, Any]:
+        """The `mcp` proxy could not reach the shared daemon and its own hard-coded
+        /Applications/CuaDriver.app relaunch failed. Start the pinned daemon again; retry only
+        replay-safe reads, never a mutating call."""
+        if self._daemon_restarts >= self._DAEMON_RESTART_CAP:
+            logger.warning("cua-driver daemon unreachable again during %s (%d restarts); not restarting",
+                           name, self._daemon_restarts)
+            message = (f"cua-driver daemon is not running and was restarted {self._daemon_restarts} times "
+                       "this session; not restarting it again. Run `hermes computer-use doctor` for details.")
+            return _tool_envelope(message, [], {"ok": False, "code": "daemon_unavailable",
+                                                "operation": name, "message": message},
+                                  True, [])
+        driver_cmd = _driver.resolve_cua_driver_cmd()
+        restart_failure = _daemon.start_standard_daemon(driver_cmd) if driver_cmd \
+            else "no pinned cua-driver binary is installed"
+        if restart_failure:
+            message = (f"cua-driver daemon is not running and could not be restarted: {restart_failure}. "
+                       "Run `hermes computer-use doctor` for details.")
+            return _tool_envelope(message, [], {"ok": False, "code": "daemon_restart_failed",
+                                                "operation": name, "message": message,
+                                                "detail": str(detail)}, True, [])
+        self._daemon_restarts += 1
+        if name in self._TRANSPORT_REPLAY_SAFE_TOOLS:
+            logger.warning("cua-driver daemon restarted after it was unreachable during %s; retrying the read", name)
+            try:
+                return self._bridge.run(self._call_tool_async(name, args), timeout=timeout)
+            except Exception as retry_exc:
+                return _outcome_unknown(name, retry_exc, "transport_outcome_unknown")
+        logger.warning("cua-driver daemon restarted after it was unreachable during %s; the action was NOT dispatched", name)
+        message = ("cua-driver daemon was not running. Hermes restarted it from the pinned bundle. "
+                   f"The {name} action was NOT dispatched, so it is safe to re-issue it.")
+        return _tool_envelope(message, [], {"ok": False, "code": "daemon_restarted",
+                                            "operation": name, "message": message,
+                                            "next_step": "reissue_action",
+                                            "detail": str(detail)}, True, [])
