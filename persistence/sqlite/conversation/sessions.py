@@ -75,6 +75,8 @@ _MARKERS = (
     ("_delegate_from", SessionLineageKind.DELEGATE),
     ("_branched_from", SessionLineageKind.BRANCH),
     ("_reset_from", SessionLineageKind.RESET),
+    ("_nested_from", SessionLineageKind.NESTED),
+    ("_probe_from", SessionLineageKind.PROBE),
 )
 _MARKER_OF_KIND = {kind: key for key, kind in _MARKERS}
 _TITLE_SOURCES = {source.value: source for source in TitleSource}
@@ -284,6 +286,8 @@ def _list_entry(holder: StoreHolder, row: Mapping[str, Any], *, compact: bool = 
         continuation_kind=row.get("continuation_kind"),
         compact=compact,
         first_branch_message=row.get("first_branch_message") or None,
+        child_count=int(row.get("child_count") or 0),
+        attached_child=bool(row.get("_attached_child")),
     )
 
 
@@ -472,19 +476,31 @@ class SQLiteSessionRepository:
         model_config: Optional[Mapping[str, Any]] = None,
         system_prompt: Optional[str] = None,
         title: Optional[str] = None,
+        parent_session_id: Optional[SessionId] = None,
+        lineage_kind: SessionLineageKind = SessionLineageKind.NONE,
+        hidden: bool = False,
     ) -> SessionRecord:
         holder = self._store.holder()
         model_config = dict(model_config) if model_config else None
+        if isinstance(lineage_kind, str):
+            lineage_kind = SessionLineageKind(lineage_kind)
+        if lineage_kind is not SessionLineageKind.NONE:
+            if not parent_session_id:
+                raise ValueError(f"lineage_kind {lineage_kind.value!r} requires parent_session_id")
+            if marker := _MARKER_OF_KIND.get(lineage_kind):
+                model_config = {**(model_config or {}), marker: str(parent_session_id)}
 
         def _atomic(conn):
             if conflict := create_conflict(conn, session_id):  # one BEGIN IMMEDIATE write: a racing create sees the row
                 return None, conflict
             conn.execute(
                 """INSERT INTO sessions (
-                   id, source, model, model_config, system_prompt, started_at
-                ) VALUES (?, ?, ?, ?, ?, ?)""",
+                   id, source, model, model_config, system_prompt, started_at,
+                   parent_session_id, hidden
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                 (session_id, source, model, json.dumps(model_config) if model_config else None,
-                 system_prompt, time.time()))
+                 system_prompt, time.time(),
+                 str(parent_session_id) if parent_session_id else None, 1 if hidden else 0))
             if title is not None:
                 clean_title = sanitize_title(str(title))
                 if clean_title:

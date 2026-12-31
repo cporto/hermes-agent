@@ -175,9 +175,14 @@ def _session_row(session, entry=None) -> dict[str, Any]:
         "archived", "hidden", "system_prompt")} | {"id": session.session_id, "model_config": dict(session.model_config)}
     # Carried fields (complete flag, compressor threshold usage): a record without them reads as unset.
     row.update({key: getattr(session, key, None) for key in ("complete", "context_usage")})
+    lineage_kind = getattr(session, "lineage_kind", SessionLineageKind.NONE)
+    row["lineage_kind"] = None if lineage_kind is SessionLineageKind.NONE else lineage_kind.value
     if entry is not None:
         row.update(last_active=entry.last_active, preview=entry.preview)
         row.update({"_lineage_root_id": entry.lineage_root_id} if entry.lineage_root_id is not None else {})
+        row["child_count"] = entry.child_count
+        if entry.attached_child:
+            row["_attached_child"] = True
     return row
 
 
@@ -2631,7 +2636,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             "id", "source", "user_id", "model", "title", "started_at", "ended_at", "end_reason",
             "message_count", "tool_call_count", "input_tokens", "output_tokens",
             "cache_read_tokens", "cache_write_tokens", "reasoning_tokens", "estimated_cost_usd",
-            "actual_cost_usd", "api_call_count", "parent_session_id", "last_active", "preview",
+            "actual_cost_usd", "api_call_count", "parent_session_id", "lineage_kind", "child_count",
+            "last_active", "preview",
             "_lineage_root_id", "pinned", "archived", "hidden", "complete", "pending", "changes")
         payload = {key: session.get(key) for key in safe_keys if key in session}
         # SQLite stores the flags as 0/1.
@@ -2861,8 +2867,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                     sessions = await _list()
             except Exception:
                 pass  # resolution degrades to today's no-row behavior
-        # Back-filled pins arrive PAST the limit: counting them would report a page that doesn't exist.
-        windowed = sum(1 for s in sessions if not s.get("pinned"))
+        # Back-filled pins arrive PAST the limit and attached children follow the root window:
+        # counting either would report a page that doesn't exist.
+        windowed = sum(1 for s in sessions if not s.get("pinned") and not s.get("_attached_child"))
         return web.json_response({
             "object": "list",
             "data": await asyncio.gather(*(self._session_response(s) for s in sessions)),
@@ -2881,6 +2888,27 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         store = self._store_beside(await self._ensure_store_async())
         if store is None:
             return self._session_db_unavailable()
+        parent_session_id = None
+        lineage_kind = SessionLineageKind.NONE
+        raw_parent = body.get("parent_session_id")
+        if raw_parent is not None:
+            if not isinstance(raw_parent, str) or not raw_parent.strip():
+                return _error_response("parent_session_id must be a non-empty string", 400, code="invalid_parent")
+            parent_session_id = raw_parent.strip()
+            raw_kind = body.get("lineage_kind")
+            if raw_kind is None:
+                lineage_kind = SessionLineageKind.NESTED
+            elif isinstance(raw_kind, str) and raw_kind.strip().lower() in ("nested", "probe", "delegate"):
+                lineage_kind = SessionLineageKind(raw_kind.strip().lower())
+            else:
+                return _error_response(
+                    "lineage_kind must be one of: nested, probe, delegate", 400, code="invalid_lineage_kind")
+            if await store.aio.sessions.get(parent_session_id) is None:
+                return _error_response(
+                    f"Parent session not found: {parent_session_id}", 400, code="invalid_parent")
+        hidden = body.get("hidden", False)
+        if not isinstance(hidden, bool):
+            return _error_response("hidden must be a boolean", 400, code="invalid_hidden")
         raw_id = body.get("id") or body.get("session_id")
         session_id = str(raw_id).strip() if raw_id else f"api_{int(time.time())}_{uuid.uuid4().hex[:8]}"
         from gateway.session import _is_path_unsafe
@@ -2911,7 +2939,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         try:  # one write: a racing create sees the row, and a held title keeps nothing
             session = _session_row(await store.aio.sessions.create_exclusive(
                 session_id, source=source, model=model_name, model_config=model_config, system_prompt=system_prompt,
-                title=None if (title := body.get("title")) is None else str(title)))
+                title=None if (title := body.get("title")) is None else str(title),
+                parent_session_id=parent_session_id, lineage_kind=lineage_kind, hidden=hidden))
         except SessionExists as exc:  # a live row, or a deleted id's fence: refused now, not on every turn
             return _error_response(f"{exc}: {session_id}", 409, code=exc.code)
         except RetiredSessionError:

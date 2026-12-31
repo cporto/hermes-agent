@@ -43,7 +43,7 @@ def _non_continuation_child_sql(child: str = "", parent: str = "?") -> str:
     ``child`` is the column prefix (``""``, ``"c."``); single owner so prune and compression agree."""
     return "".join(
         f"  AND COALESCE({_sql_json_extract(f'{child}model_config', f'$.{marker}')}, '') != {parent}\n"
-        for marker in ("_branched_from", "_delegate_from", "_reset_from")
+        for marker in ("_branched_from", "_delegate_from", "_reset_from", "_nested_from", "_probe_from")
     ) + f"  AND COALESCE({child}source, '') != 'tool'\n"
 
 # ── Session lineage predicates ({a} = sessions alias) ───────────────────────

@@ -40,6 +40,10 @@ def _delegate_from_json(col: str = "model_config") -> str:
     return _sql_json_extract(col, "$._delegate_from")
 
 
+def _probe_from_json(col: str = "model_config") -> str:
+    return _sql_json_extract(col, "$._probe_from")
+
+
 _MODEL_CONFIG_ROW_MISSING = object()
 
 
@@ -199,6 +203,8 @@ def _expand_compression_lineage_ids(conn, frontier: list[str]) -> list[str]:
         child_filter = (
             f"{_sql_json_extract('child.model_config', '$._branched_from')} IS NULL "
             f"AND {_sql_json_extract('child.model_config', '$._delegate_from')} IS NULL "
+            f"AND {_sql_json_extract('child.model_config', '$._nested_from')} IS NULL "
+            f"AND {_sql_json_extract('child.model_config', '$._probe_from')} IS NULL "
             f"AND NOT ({_RESET_CHILD_SQL.format(a='child')}) "
             "AND COALESCE(child.source, '') != 'tool'"
         )
@@ -259,6 +265,42 @@ def _delete_delegate_children(conn, parent_ids: list[str], *, media_root: str) -
         conn.execute(f"DELETE FROM messages WHERE session_id IN ({ph})", chunk)
         # FK safety: orphan any untagged stragglers pointing at a doomed row.
         conn.execute(f"UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id IN ({ph})", chunk)
+        conn.execute(f"DELETE FROM sessions WHERE id IN ({ph})", chunk)
+    return ids
+
+
+def _collect_ephemeral_child_ids(conn, parent_ids: list[str]) -> list[str]:
+    """Direct children of *parent_ids* that are hidden or carry the probe marker: deleted with the parent.
+
+    Durable children (nested, branch, reset, plain subagent without the delegate marker) are orphaned instead.
+    """
+    parents = {sid for sid in parent_ids if sid}
+    probe = _probe_from_json()
+    found: list[str] = []
+    for chunk in _id_chunks(sorted(parents), _SQL_IN_CHUNK // 2):
+        ph = _session_ids_placeholders(chunk)
+        rows = conn.execute(
+            f"SELECT id FROM sessions WHERE parent_session_id IN ({ph}) "
+            f"AND (COALESCE(hidden, 0) != 0 OR COALESCE({probe}, '') != '')",
+            chunk,
+        ).fetchall()
+        for row in rows:
+            sid = row["id"]
+            if sid not in parents and sid not in found:
+                found.append(sid)
+    return found
+
+
+def _delete_ephemeral_children(conn, parent_ids: list[str], *, media_root: str) -> list[str]:
+    ids = _collect_ephemeral_child_ids(conn, parent_ids)
+    if not ids:
+        return []
+    from persistence.sqlite.conversation._store.retirement import retire_sessions
+    retire_sessions(conn, ids, media_root=media_root)
+    for chunk in _id_chunks(ids):
+        ph = _session_ids_placeholders(chunk)
+        conn.execute(f"UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id IN ({ph})", chunk)
+        conn.execute(f"DELETE FROM messages WHERE session_id IN ({ph})", chunk)
         conn.execute(f"DELETE FROM sessions WHERE id IN ({ph})", chunk)
     return ids
 
@@ -530,6 +572,8 @@ def reopen_session(holder: StoreHolder, session_id: str) -> None:
             f"WHERE child.parent_session_id = ? AND {_sql_json_extract('child.model_config', '$._reset_from')} IS NULL "
             f"AND {_sql_json_extract('child.model_config', '$._branched_from')} IS NULL "
             f"AND {_sql_json_extract('child.model_config', '$._delegate_from')} IS NULL "
+            f"AND {_sql_json_extract('child.model_config', '$._nested_from')} IS NULL "
+            f"AND {_sql_json_extract('child.model_config', '$._probe_from')} IS NULL "
             "AND COALESCE(child.source, '') != 'tool' "
             "AND child.started_at >= (SELECT p.started_at FROM sessions p WHERE p.id = child.parent_session_id) "
             f"AND {_legacy_reset_child_sql('child', _session_ids_placeholders(_RESET_END_REASONS))}",
@@ -1333,8 +1377,10 @@ def list_sessions_rich(
     archived must still return. ``local_created_sources`` restricts ``source='local'``
     rows to those surfaces before LIMIT/OFFSET. ``workspace_key``: the ``hermes -c`` folder rule."""
     holder.flush_for_read()  # rows carry token/cost totals
+    # The LIMIT/OFFSET window always selects roots/listable rows; include_children attaches
+    # each returned root's direct children after the window instead of widening it.
     where_clauses, params = _session_filter_where(
-        exclude_children=not include_children, source=source, sources=sources, session_key=session_key,
+        exclude_children=True, source=source, sources=sources, session_key=session_key,
         exclude_sources=exclude_sources, cwd_prefix=cwd_prefix, min_message_count=min_message_count,
         archived_only=archived_only, include_archived=include_archived, include_subagents=include_subagents,
         local_created_sources=local_created_sources, workspace_key=workspace_key, include_hidden=include_hidden,
@@ -1445,7 +1491,7 @@ def list_sessions_rich(
     if include_pinned:
         seen_ids = {s["id"] for s in sessions}
         pinned_clauses, pinned_params = _session_filter_where(
-            exclude_children=not include_children, source=source, sources=sources,
+            exclude_children=True, source=source, sources=sources,
             session_key=session_key, exclude_sources=exclude_sources, cwd_prefix=cwd_prefix,
             min_message_count=min_message_count, archived_only=False, include_archived=True,
             include_subagents=include_subagents, local_created_sources=local_created_sources,
@@ -1474,6 +1520,57 @@ def list_sessions_rich(
     if heads:
         from persistence.sqlite.conversation._store.local import annotate_local_lineages
         sessions = annotate_local_lineages(sessions, heads)
+    if include_children and sessions:
+        root_ids = [s["id"] for s in sessions if s.get("id")]
+        child_clauses, child_params = _session_filter_where(
+            exclude_children=False, source=source, sources=sources, session_key=session_key,
+            exclude_sources=exclude_sources, cwd_prefix=cwd_prefix, min_message_count=min_message_count,
+            archived_only=archived_only, include_archived=include_archived, include_subagents=include_subagents,
+            local_created_sources=local_created_sources, workspace_key=workspace_key, include_hidden=include_hidden,
+        )
+        children_by_parent: dict[str, list[dict[str, Any]]] = {}
+        for chunk in _id_chunks(root_ids):
+            ph = _session_ids_placeholders(chunk)
+            child_where = _where_sql(child_clauses + [f"s.parent_session_id IN ({ph})"])
+            for row in holder._read_all(
+                f"""
+                {select_head}{_sql_session_last_active("s")} AS last_active
+                {from_sessions}
+                {child_where}
+                ORDER BY s.started_at DESC, s.id DESC
+                """,
+                child_params + list(chunk),
+            ):
+                child = _list_row(row)
+                parent_key = str(child.get("parent_session_id") or "")
+                if not parent_key:
+                    continue
+                bucket = children_by_parent.setdefault(parent_key, [])
+                if len(bucket) < 200:  # defensive cap per root
+                    bucket.append(child)
+        if children_by_parent:
+            attached: list[dict[str, Any]] = []
+            root_id_set = set(root_ids)
+            for s in sessions:
+                attached.append(s)
+                for child in children_by_parent.get(s["id"], ()):
+                    if child.get("id") in root_id_set:
+                        continue  # already a listable root row in the window
+                    child["_attached_child"] = True
+                    attached.append(child)
+            sessions = attached
+    if sessions:
+        counts: dict[str, int] = {}
+        for chunk in _id_chunks([s["id"] for s in sessions if s.get("id")]):
+            ph = _session_ids_placeholders(chunk)
+            for row in holder._read_all(
+                f"SELECT parent_session_id, COUNT(*) AS n FROM sessions "
+                f"WHERE parent_session_id IN ({ph}) GROUP BY parent_session_id",
+                list(chunk),
+            ):
+                counts[str(row["parent_session_id"])] = int(row["n"])
+        for s in sessions:
+            s["child_count"] = counts.get(s.get("id"), 0)
     if include_preview:
         from persistence.sqlite.conversation._store.portability import hydrate_branch_first_messages
         hydrate_branch_first_messages(holder, sessions)
@@ -1768,7 +1865,7 @@ def delete_session(
         from persistence.sqlite.conversation._store.local import owned_lineage_ids
         scope = owned_lineage_ids(conn, session_id)
         target_ids = (
-            [*scope, *_collect_delegate_child_ids(conn, scope)]
+            [*scope, *_collect_delegate_child_ids(conn, scope), *_collect_ephemeral_child_ids(conn, scope)]
             if exclude_active_write_guards or expected_ids is not None else None
         )
         if exclude_active_write_guards and target_ids is not None and _guarded_ids(holder, conn, target_ids):
@@ -1786,12 +1883,14 @@ def delete_session(
         from persistence.sqlite.conversation._store.retirement import retire_sessions
         retire_sessions(conn, scope, media_root=media_root)
         delegate_ids = _delete_delegate_children(conn, scope, media_root=media_root)
+        ephemeral_ids = _delete_ephemeral_children(conn, scope, media_root=media_root)
         for sid in scope:  # orphan remaining children (branches) so FK is satisfied
             conn.execute("UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id = ?", (sid,))
             conn.execute("DELETE FROM messages WHERE session_id = ?", (sid,))
         conn.executemany("DELETE FROM sessions WHERE id = ?", [(sid,) for sid in scope])
         _delete_unreferenced_system_prompts(conn)
-        removed_ids.extend([session_id, *sorted(set(scope) - {session_id}), *sorted(delegate_ids)])
+        removed_ids.extend([session_id, *sorted(set(scope) - {session_id}), *sorted(delegate_ids),
+                            *sorted(ephemeral_ids)])
         return True
     holder._execute_write(_do)
     return tuple(removed_ids)

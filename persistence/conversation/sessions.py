@@ -331,12 +331,14 @@ class RecentBrowseTimeout(TransientStoreError, TimeoutError):
 
 
 class SessionLineageKind(Enum):
-    """The fork marker a child carries in ``model_config`` (``_delegate_from``, ``_branched_from``, ``_reset_from``)."""
+    """The fork marker a child carries in ``model_config`` (``_delegate_from``, ``_branched_from``, ``_reset_from``, ``_nested_from``, ``_probe_from``)."""
 
     NONE = "none"
     DELEGATE = "delegate"
     BRANCH = "branch"
     RESET = "reset"
+    NESTED = "nested"
+    PROBE = "probe"
 
 
 class TitleSource(Enum):
@@ -593,6 +595,10 @@ class SessionListEntry:
     continuation_kind: Optional[str] = None
     compact: bool = False
     first_branch_message: Optional[str] = None
+    #: Direct children of this row (all rows, hidden included); an additive listing fact.
+    child_count: int = 0
+    #: True for a child attached after the root window by ``include_children``; internal to the listing.
+    attached_child: bool = False
 
     def as_list_row(self) -> dict[str, JsonValue]:
         row = self._head_cells()
@@ -967,8 +973,11 @@ class SessionRepository(Protocol):
         model_config: Optional[Mapping[str, JsonValue]] = None,
         system_prompt: Optional[str] = None,
         title: Optional[str] = None,
+        parent_session_id: Optional[SessionId] = None,
+        lineage_kind: SessionLineageKind = SessionLineageKind.NONE,
+        hidden: bool = False,
     ) -> SessionRecord:
-        """Insert a bare row only if the id is new and not retired, with the sanitized title (no title source; ``created_source`` and ``profile_name`` unset), in one transaction; returns the row. An existing row raises :class:`SessionExists`, a retired id ``RetiredSessionError('session_deleted')``, a held title :class:`TitleConflict` (nothing kept), an oversized title ``ValueError``."""
+        """Insert a bare row only if the id is new and not retired, with the sanitized title (no title source; ``created_source`` and ``profile_name`` unset), in one transaction; returns the row. ``parent_session_id`` stores the parent edge; a non-``NONE`` ``lineage_kind`` writes its marker naming the parent into ``model_config``; ``hidden`` stores the row flag. An existing row raises :class:`SessionExists`, a retired id ``RetiredSessionError('session_deleted')``, a held title :class:`TitleConflict` (nothing kept), an oversized title ``ValueError``."""
         ...
 
     def end(self, session_id: SessionId, reason: str) -> None:
