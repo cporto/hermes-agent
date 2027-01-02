@@ -1771,6 +1771,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             ("POST", "/api/sessions/{session_id}/clarify", self._handle_session_clarify),
             ("POST", "/api/sessions/{session_id}/chat", self._handle_session_chat),
             ("POST", "/api/sessions/{session_id}/chat/stream", self._handle_session_chat_stream),
+            ("GET", "/api/sessions/{session_id}/queue", self._handle_session_queue),
             ("POST", "/api/sessions/{session_id}/btw", self._handle_session_btw),
             ("POST", "/api/sessions/{session_id}/model", self._handle_session_model_lock),
             ("POST", "/v1/chat/completions", self._handle_chat_completions),
@@ -3832,6 +3833,35 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             return _side_question_error(f"Side question failed: {exc}", 502, "side_question_failed")
         return web.json_response({"answer": answer, "kind": "side_question"})  # ty: ignore[missing-union-attribute] -- aiohttp is optional (web is None only without it)
 
+    async def _handle_session_queue(self, request: web.Request) -> web.Response:  # ty: ignore[missing-union-attribute] -- aiohttp is optional (web is None only without it)
+        """GET /api/sessions/{id}/queue — the session's queued (not yet started) admissions, FIFO order."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        session_id = request.match_info["session_id"]
+        _session, err = await self._get_existing_session_or_404(session_id)
+        if err is not None:
+            return err
+        from gateway.session_authorities import require_active_authority
+        from gateway.session_authority import admission_row
+        from gateway.platforms.api_server_store import authority_store
+        try:
+            authority = require_active_authority(self.gateway_runner, lambda: self._ensure_store())
+            store = authority_store(authority)
+            records = await asyncio.to_thread(store.admissions.list, session_id=session_id)
+        except Exception:  # health: allow BLE001 -- queue listing degrades to empty on authority/store failure
+            return web.json_response({"object": "hermes.session.queue", "session_id": session_id, "items": []})  # ty: ignore[missing-union-attribute] -- aiohttp is optional (web is None only without it)
+        items = []
+        for record in sorted(records, key=lambda r: (getattr(r, "seq", 0) or 0)):
+            row = admission_row(record)
+            if row.get("status") != "queued":
+                continue
+            payload = row.get("payload") or {}
+            text = payload.get("text")
+            items.append({"admission_id": row.get("admission_id"), "seq": row.get("seq"),
+                          "text": text if isinstance(text, str) else ""})
+        return web.json_response({"object": "hermes.session.queue", "session_id": session_id, "items": items})  # ty: ignore[missing-union-attribute] -- aiohttp is optional (web is None only without it)
+
     @_admit_api_agent_request
     async def _handle_session_chat_stream(self, request: web.Request) -> web.StreamResponse:
         """POST /api/sessions/{session_id}/chat/stream — SSE wrapper over _run_agent."""
@@ -3991,6 +4021,15 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 logger.exception("[api_server] approval-notify bridge failed")
 
         async def _run_and_signal() -> None:
+            def _on_admitted(admitted):
+                try:
+                    row = admitted[2]
+                    state = "queued" if row.get("status") == "queued" else "started"
+                    events.enqueue("admission", {"admission_id": row.get("admission_id"), "state": state,
+                                                 "session_id": session_id, "message_id": message_id})
+                except Exception:
+                    logger.exception("[api_server] admission event failed")
+
             # Interactive-approval opt-in (Mercury approval card): when the client
             # declared X-Hermes-Interactive-Approval, bind the opt-in CONTEXTVAR for
             # this run's context. This makes _is_gateway_approval_context() return
@@ -4035,6 +4074,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                     tool_progress_callback=_tool_progress, interim_assistant_callback=_commentary,
                     active_run_id=run_id, approval_notify_callback=approval_notify,
                     approval_session_key=run_id, clarify_notify_callback=_clarify_notify,
+                    on_admitted=_on_admitted,
                     **_reasoning_kw,
                     **cast("dict[str, Any]", ctx["run_kwargs"]))
                 await events.flush()
@@ -4693,7 +4733,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         notification_display_kind: str = "",
         resume_unanswered_turn: bool = False, approval_notify_callback=None,
         approval_session_key: Optional[str] = None, clarify_notify_callback=None,
-        walked_from: Optional[str] = None, stop_on_cancel=False) -> tuple:
+        walked_from: Optional[str] = None, stop_on_cancel=False, on_admitted=None) -> tuple:
         """Create an agent and run one turn in a thread executor -> ``(result, usage)``.
         ``approval_notify_callback`` (with ``approval_session_key``) routes dangerous-command
         approval requests to the caller's stream, keyed like ``/v1/runs`` approvals (#51871).
@@ -4710,7 +4750,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         (``agent.session_persistence.adopt_unanswered_turn``; #115325)."""
         if getattr(self.gateway_runner, "session_authority", None) is not None:
             from gateway.session_api_turn import run_api_turn
-            return await run_api_turn(self, user_message=user_message, conversation_history=conversation_history,
+            turn_kwargs = dict(
+                user_message=user_message, conversation_history=conversation_history,
                 ephemeral_system_prompt=ephemeral_system_prompt, session_id=session_id,
                 stream_delta_callback=stream_delta_callback, tool_progress_callback=tool_progress_callback,
                 tool_start_callback=tool_start_callback, tool_complete_callback=tool_complete_callback,
@@ -4727,6 +4768,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 notification_display_kind=notification_display_kind,
                 approval_notify_callback=approval_notify_callback, approval_session_key=approval_session_key,
                 clarify_notify_callback=clarify_notify_callback, stop_on_cancel=stop_on_cancel)
+            if on_admitted is not None:
+                turn_kwargs["on_admitted"] = on_admitted
+            return await run_api_turn(self, **turn_kwargs)
         loop = asyncio.get_running_loop()
         # ContextVars do not follow run_in_executor threads: capture here, re-enter in _run().
         request_profile = _api_request_profile.get()

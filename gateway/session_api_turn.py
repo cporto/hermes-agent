@@ -574,7 +574,7 @@ async def _persist_turn_usage(adapter, admitted, usage):
 
 
 async def run_api_turn(adapter, *, approval_notify_callback=None, approval_session_key=None,
-                       clarify_notify_callback=None, stop_on_cancel=False, **kwargs):
+                       clarify_notify_callback=None, stop_on_cancel=False, on_admitted=None, **kwargs):
     admission, cancelled = admit_api_turn_async(
         adapter,
         # Thread the turn-unique run_id (approval_session_key) into the admission payload so the
@@ -593,6 +593,11 @@ async def run_api_turn(adapter, *, approval_notify_callback=None, approval_sessi
             admitted, cancelled = await admission, True
     else:
         admitted = await admission
+    if on_admitted is not None:
+        try:
+            on_admitted(admitted)
+        except Exception:
+            logging.getLogger(__name__).debug('on_admitted callback failed', exc_info=True)
     has_approval = approval_notify_callback is not None and approval_session_key
     if not has_approval and clarify_notify_callback is None:
         result, usage = await observe_api_turn(admitted, **kwargs)
